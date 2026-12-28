@@ -3,19 +3,97 @@
 #define GDLA_PERIODIC_LOCAL_EXCHANGE_HPP
 
 #include "periodic_loop3_core.hpp"
+#include <functional>
 
 namespace gdla::contractions::periodic_detail {
 
-// Retain this rank's ordered stream as indices into per-slot key tables.
-// No tensor pointers survive an invocation. Index 3 is the output slot.
+// The seven owner-local EXX stages need only two independent input
+// indices per product. Tasks own disjoint outputs within each panel.
+// No tensor pointers or packed values survive an invocation.
 struct CpuLocalStage {
-    using Step = std::array<std::uint32_t, 4>;
+    using Index = std::uint32_t;
+    struct Step {
+        Index first, second;
+        std::array<Index, 3> inputs(Stage stage, Index output) const {
+            if (stage == Stage::Pair11) return {first, second, second}; // D and W share a key
+            if (stage == Stage::Close22) return {first, output, second}; // W is the output key
+            if (operands(stage).reuse == Reuse::WX) return {first, first, second}; // X and W run together
+            return {first, second, 0};
+        }
+    };
+    struct Task { Index output, step_end; };
+    struct Panel { Index task_end, wx_end; bool pack; };
     std::array<std::vector<Key>, 4> keys;
     std::vector<Step> steps;
+    std::vector<Task> tasks;
+    std::vector<Panel> panels;
     bool attempted = false, ready = false;
-    void capture(int nop, const std::vector<Term>& terms, std::size_t limit);
-    void expand(int nop, std::vector<Term>& terms) const;
+
+    const std::vector<Key>& input_keys(Stage stage, int slot) const {
+        if (stage == Stage::Pair11 && slot == 2) return keys[1];
+        if (stage == Stage::Close22 && slot == 1) return keys[3];
+        return keys[slot];
+    }
+    std::size_t bytes() const;
+    void capture(Stage stage, const std::vector<Term>& terms, std::size_t limit,
+                 bool combine, std::size_t capacity,
+                 const std::function<std::size_t(const Term&)>& wx_size);
 };
+
+// Only bindings and scratch space are call-local. Keep the cached
+// schedule independent of the values and lifetimes of all operands.
+template<class T>
+void replay_cpu_products(const CpuLocalStage& schedule, Stage stage,
+                         const std::array<std::vector<const RI::Tensor<T>*>, 3>& inputs,
+                         const std::vector<RI::Tensor<T>*>& outputs) {
+    const int nop = operands(stage).count;
+    std::vector<std::vector<double>> real;
+    if constexpr (std::is_same_v<T, std::complex<double>>) {
+        if (stage == Stage::LeftCG || stage == Stage::RightCG || stage == Stage::Pair11) {
+            std::size_t words = (32u << 20) / sizeof(double);
+            real.resize(inputs[0].size());
+            for (std::size_t i = 0; i < real.size(); ++i)
+                if (!pack_real_tile(*inputs[0][i], real[i], words)) {
+                    real.clear();
+                    break;
+                }
+        }
+    }
+    const bool reverse = stage == Stage::Close12;
+    const auto& second_keys = schedule.input_keys(stage, 1);
+    std::size_t first_task = 0;
+    std::size_t first_wx = 0;
+    for (const auto& batch : schedule.panels) {
+        WxPanel<T> panel;
+        std::vector<std::vector<T>> packed;
+        if (batch.pack) {
+            packed.resize(batch.wx_end - first_wx);
+            panel.jobs.reserve(packed.size());
+            for (auto i = first_wx; i < batch.wx_end; ++i)
+                panel.jobs.push_back({inputs[0][i], inputs[1][i], &packed[i - first_wx]});
+        }
+        run_cpu_tasks(panel, reverse, true, batch.task_end - first_task,
+                      [&](std::size_t offset, ProductScratch<T>& scratch, ProductScratch<T>&) {
+            const auto ti = first_task + offset;
+            const auto& task = schedule.tasks[ti];
+            auto& out = *outputs[task.output];
+            const auto begin = ti ? schedule.tasks[ti-1].step_end : 0;
+            for (auto i = begin; i < task.step_end; ++i) {
+                const auto ids = schedule.steps[i].inputs(stage, task.output);
+                const auto* third = nop == 3 ? inputs[2][ids[2]] : nullptr;
+                if (batch.pack) {
+                    close_wx(reverse, packed[ids[0] - first_wx], *third, out);
+                } else {
+                    const auto* c = real.empty() ? nullptr : real[ids[0]].data();
+                    product<T>(scratch, stage, second_keys[ids[1]], *inputs[0][ids[0]],
+                               *inputs[1][ids[1]], third, out, nullptr, nullptr, c);
+                }
+            }
+        });
+        first_task = batch.task_end;
+        first_wx = batch.wx_end;
+    }
+}
 
 // Derivatives use subsets of the four closures and can differentiate
 // either coefficient. Close21 and Close22 share the same left product.

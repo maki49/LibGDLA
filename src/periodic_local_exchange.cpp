@@ -71,41 +71,130 @@ void pack(CpuExchangePlan::Route& rounds, const std::vector<Delivery>& edges, in
     }
 }
 
-} // namespace
+struct Run { CpuLocalStage::Index begin, end; };
 
-void CpuLocalStage::capture(int nop, const std::vector<Term>& terms, std::size_t limit) {
-    attempted = true;
-    if (terms.size() > limit / sizeof(Step) || terms.size() > UINT32_MAX) return;
-    limit -= terms.size() * sizeof(Step);
-    CpuLocalStage next;
-    next.steps.resize(terms.size());
-    for (int slot = 0; slot < 4; ++slot) {
-        if (slot == nop && nop < 3) continue;
-        auto& keys = next.keys[slot];
-        std::unordered_map<Key, std::uint32_t, KeyHash> index;
-        for (std::size_t i = 0; i < terms.size(); ++i) {
-            const auto& k = slot == 3 ? terms[i].out : terms[i].input[slot];
-            const auto [it, fresh] = index.try_emplace(k, static_cast<std::uint32_t>(keys.size()));
-            if (fresh) {
-                if (limit < sizeof(Key)) return;
-                limit -= sizeof(Key);
-                keys.push_back(k);
-            }
-            next.steps[i][slot] = it->second;
+std::vector<Run> local_runs(Stage stage, const std::vector<Term>& terms) {
+    using Index = CpuLocalStage::Index;
+    // Keep a whole W run together. Close12 outputs in different columns
+    // cannot overlap. Group runs by column to reuse output tasks, keeping
+    // the original summation order within each column.
+    std::vector<Run> runs;
+    if (operands(stage).reuse == Reuse::WX) {
+        for (Index i = 0; i < terms.size();) {
+            const Index first = i++;
+            while (i < terms.size() && terms[i].input[1] == terms[first].input[1]) ++i;
+            runs.push_back({first, i});
         }
-        keys.shrink_to_fit();
-    }
-    next.attempted = next.ready = true;
-    *this = std::move(next);
+        if (stage == Stage::Close12)
+            std::stable_sort(runs.begin(), runs.end(), [&](Run a, Run b) {
+                return terms[a.begin].out[1] < terms[b.begin].out[1];
+            });
+    } else if (!terms.empty()) runs.push_back({0, static_cast<Index>(terms.size())});
+    return runs;
 }
 
-void CpuLocalStage::expand(int nop, std::vector<Term>& terms) const {
-    terms.reserve(steps.size());
-    for (const auto& s : steps) {
-        Term t{keys[3][s[3]], {}};
-        for (int i = 0; i < nop; ++i) t.input[i] = keys[i][s[i]];
-        terms.push_back(t);
+} // namespace
+
+std::size_t CpuLocalStage::bytes() const {
+    std::size_t n = steps.capacity()*sizeof(Step) + tasks.capacity()*sizeof(Task)
+                  + panels.capacity()*sizeof(Panel);
+    for (const auto& table : keys) n += table.capacity()*sizeof(Key);
+    return n;
+}
+
+void CpuLocalStage::capture(Stage stage, const std::vector<Term>& terms, std::size_t limit,
+                            bool combine, std::size_t capacity,
+                            const std::function<std::size_t(const Term&)>& wx_size) {
+    attempted = true;
+    if (terms.size() > limit / sizeof(Step) || terms.size() > UINT32_MAX) return;
+    CpuLocalStage next;
+    next.steps.resize(terms.size());
+    const bool wx = operands(stage).reuse == Reuse::WX;
+    const int last = wx || stage == Stage::Close22 ? 2 : 1;
+
+    const auto runs = local_runs(stage, terms);
+    // Count products per output, then fill its contiguous range directly.
+    // Check the budget incrementally and again after shrinking the tables.
+    std::size_t remaining = limit - terms.size()*sizeof(Step);
+    std::array<std::unordered_map<Key, Index, KeyHash>, 4> ids;
+    auto intern = [&](int slot, const Key& k) -> Index {
+        auto& keys = next.keys[slot];
+        const auto [it, fresh] = ids[slot].try_emplace(k, static_cast<Index>(keys.size()));
+        if (fresh) {
+            if (remaining < sizeof(Key)) return UINT32_MAX;
+            remaining -= sizeof(Key);
+            keys.push_back(k);
+        }
+        return it->second;
+    };
+    std::vector<Index> task_for;
+    Index pos = 0;
+    for (std::size_t begin = 0; begin < runs.size();) {
+        std::size_t end = begin;
+        std::size_t words = 0;
+        std::size_t count = 0;
+        const auto first_task = next.tasks.size();
+        while (end < runs.size()) {
+            const auto& run = runs[end];
+            const auto& head = terms[run.begin];
+            if (wx) {
+                const auto n = wx_size(head);
+                if (end != begin && (words > capacity || n > capacity - words)) break;
+                if (remaining < 2*sizeof(Key)) return;
+                remaining -= 2*sizeof(Key);
+                next.keys[0].push_back(head.input[0]);
+                next.keys[1].push_back(head.input[1]);
+                words += n;
+            }
+            for (auto i = run.begin; i < run.end; ++i) {
+                const Index out = intern(3, terms[i].out);
+                if (out == UINT32_MAX) return;
+                if (out == task_for.size()) task_for.push_back(UINT32_MAX);
+                auto& task = task_for[out];
+                if (task == UINT32_MAX || task < first_task) {
+                    if (remaining < sizeof(Task)) return;
+                    remaining -= sizeof(Task);
+                    task = static_cast<Index>(next.tasks.size());
+                    next.tasks.push_back({out, 0});
+                }
+                ++next.tasks[task].step_end;
+            }
+            count += run.end - run.begin;
+            ++end;
+            if (combine ? count >= exx_panel_terms : end - begin >= exx_serial_wx_runs) break;
+        }
+
+        // Turn counts into start offsets. As steps are inserted the
+        // cursors advance to the exclusive ends retained for replay.
+        for (auto i = first_task; i < next.tasks.size(); ++i) {
+            auto& cursor = next.tasks[i].step_end;
+            const Index size = cursor;
+            cursor = pos;
+            pos += size;
+        }
+        for (auto r = begin; r < end; ++r) {
+            for (auto i = runs[r].begin; i < runs[r].end; ++i) {
+                const auto& t = terms[i];
+                const Index a = wx ? static_cast<Index>(r) : intern(0, t.input[0]);
+                const Index b = intern(last, t.input[last]);
+                if (a == UINT32_MAX || b == UINT32_MAX) return;
+                auto& task = next.tasks[task_for[ids[3].at(t.out)]];
+                next.steps[task.step_end++] = {a, b};
+            }
+        }
+        if (remaining < sizeof(Panel)) return;
+        remaining -= sizeof(Panel);
+        const bool pack = wx && words <= capacity && end - begin < count && next.tasks.size() - first_task > 1;
+        const auto wx_end = wx ? static_cast<Index>(end) : 0;
+        next.panels.push_back({static_cast<Index>(next.tasks.size()), wx_end, pack});
+        begin = end;
     }
+    for (auto& table : next.keys) table.shrink_to_fit();
+    next.tasks.shrink_to_fit();
+    next.panels.shrink_to_fit();
+    if (next.bytes() > limit) return;
+    next.attempted = next.ready = true;
+    *this = std::move(next);
 }
 
 CpuExchangePlan plan_cpu_exchange(int rank, int ranks, Cell period, const Basis& ao, const Basis& aux,

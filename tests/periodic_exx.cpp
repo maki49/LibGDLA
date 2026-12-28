@@ -426,20 +426,65 @@ void check_exx_panels() {
 }
 
 void check_local_schedule() {
-    std::vector<Term> input;
-    for (int i = 0; i < 8; ++i)
-        input.push_back({key(i,0,{}), {key(0,i,{}), key(i,2,{}), key(3,i,{})}});
-    CpuLocalStage small, full;
-    small.capture(3, input, input.size()*sizeof(CpuLocalStage::Step));
-    full.capture(3, input, 4096);
-    if (small.ready || !small.steps.empty() || !full.ready)
-        throw std::runtime_error("EXX local schedule did not respect its limit");
-    std::vector<Term> output;
-    full.expand(3, output);
-    if (output.size() != input.size()) throw std::runtime_error("Incomplete CPU EXX schedule");
-    for (std::size_t i = 0; i < input.size(); ++i)
-        if (output[i].out != input[i].out || output[i].input != input[i].input)
-            throw std::runtime_error("CPU EXX schedule changed a product");
+    // Use the real joins, including reversed keys with nonzero cell
+    // translations. The indexed products must agree in order per output.
+    Directory blocks;
+    for (int i = 0; i < 5; ++i) for (int j = 0; j < 5; ++j)
+        for (int x : {-1, 0, 1}) blocks[key(i,j,{x,0,0})] = 0;
+    const auto weight = [](const Key& w) -> std::size_t { return w[0] == 1 ? 7 : 2; };
+    const auto words = [&](const Term& t) { return weight(t.input[1]); };
+    for (const auto stage : gw_stages) {
+        std::vector<Term> input;
+        using Products = std::map<Key, std::vector<std::array<Key,3>>>;
+        Products expected, actual;
+        visit_loop3(stage, blocks, blocks, blocks, blocks, blocks, {}, period, [&](const Term& t) {
+            input.push_back(t);
+            expected[t.out].push_back(t.input);
+        });
+        CpuLocalStage small, full, empty;
+        empty.capture(stage, {}, 0, true, 5, words);
+        full.capture(stage, input, 1u << 20, true, 5, words);
+        if (!empty.ready || !empty.panels.empty() || !full.ready || full.steps.size() != input.size())
+            throw std::runtime_error("Incomplete CPU EXX schedule");
+        small.capture(stage, input, full.bytes()-1, true, 5, words);
+        if (small.ready || !small.attempted || small.bytes())
+            throw std::runtime_error("EXX local schedule did not respect its limit");
+
+        std::size_t task = 0, step = 0, first_wx = 0;
+        bool packed = false, oversized = false;
+        for (const auto& panel : full.panels) {
+            std::set<Key> seen;
+            if (operands(stage).reuse == Reuse::WX) {
+                std::size_t size = 0;
+                for (auto i = first_wx; i < panel.wx_end; ++i)
+                    size += weight(full.keys[1][i]);
+                if (size > 5) {
+                    oversized = true;
+                    if (panel.pack || panel.wx_end != first_wx + 1)
+                        throw std::runtime_error("Oversized W*X run shared a panel");
+                }
+                packed |= panel.pack;
+            }
+            for (; task < panel.task_end; ++task) {
+                const auto& group = full.tasks.at(task);
+                const auto& out = full.keys[3].at(group.output);
+                if (!seen.insert(out).second) throw std::runtime_error("Concurrent CPU EXX output writers");
+                for (; step < group.step_end; ++step) {
+                    const auto ids = full.steps.at(step).inputs(stage, group.output);
+                    if (panel.pack && (ids[0] < first_wx || ids[0] >= panel.wx_end))
+                        throw std::runtime_error("W*X reference outside its panel");
+                    std::array<Key,3> keys{};
+                    for (int i = 0; i < operands(stage).count; ++i)
+                        keys[i] = full.input_keys(stage, i).at(ids[i]);
+                    actual[out].push_back(keys);
+                }
+            }
+            first_wx = panel.wx_end;
+        }
+        if (operands(stage).reuse == Reuse::WX && !(packed && oversized))
+            throw std::runtime_error("Missing EXX packing coverage");
+        if (actual != expected) throw std::runtime_error("CPU EXX schedule changed a product or sum order");
+    }
 }
 
 // Two active ranks, other ranks idle. The non-owner holds 25 remote
@@ -532,6 +577,7 @@ void check_node_exchange(int rank, int ranks) {
 
 // All AO blocks are on arbitrary atom labels. On a warm call, tag 3
 // should carry neither X nor D. Each peer gets one packed D/K payload.
+template<class T>
 void check_local_exchange(int rank, int ranks) {
     if (ranks < 2) return;
     Setting local("LIBGDLA_PERIODIC_EXX_CPU_LOCAL");
@@ -542,7 +588,7 @@ void check_local_exchange(int rank, int ranks) {
     const int n = 7;
     Basis basis, fitting;
     std::map<int, Point> pos;
-    Native<double> c, v, d;
+    Native<T> c, v, d;
     for (int i = 0; i < n; ++i) {
         const int a = 3 * i + 1;
         basis[a] = 2;
@@ -562,7 +608,7 @@ void check_local_exchange(int rank, int ranks) {
         }
     }
     local.set(rank ? "1" : "0");
-    PeriodicEXX<> inconsistent(basis, fitting);
+    PeriodicEXX<T> inconsistent(basis, fitting);
     bool rejected = false;
     try { inconsistent.set_parallel(MPI_COMM_WORLD, pos, lattice, {1,1,1}); }
     catch (const std::invalid_argument&) { rejected = true; }
@@ -574,7 +620,7 @@ void check_local_exchange(int rank, int ranks) {
         solver.set_Cs(c);
         solver.set_Vs(v);
     };
-    PeriodicEXX<> reference(basis, fitting), solver(basis, fitting);
+    PeriodicEXX<T> reference(basis, fitting), solver(basis, fitting);
     setup(reference, "0");
     setup(solver, "1");
     auto compare_local = [&](const auto& actual, const auto& expected) {
@@ -592,6 +638,13 @@ void check_local_exchange(int rank, int ranks) {
     for (int step = 0; step < 8; ++step) {
         if (step == 1)
             for (auto& [a,row] : d) for (auto& [b,t] : row) t.ptr()[0] += .625;
+        // Warm complex replays see both exactly real and complex C.
+        if constexpr (std::is_same_v<T, std::complex<double>>) {
+            if (step == 1)
+                for (auto& [a,row] : d) for (auto& [b,t] : row) t.ptr()[1] += T(0, .25);
+            if (step == 2)
+                for (auto& [a,row] : c) for (auto& [b,t] : row) t.ptr()[0] += T(0, -.125);
+        }
         // Keep the directories but replace the underlying geometry tiles.
         // A cached task stream must bind fresh pointers after each setter.
         if (step == 2) {
@@ -887,7 +940,8 @@ int main(int argc, char** argv) {
             check_local_schedule();
             check_exchange_rounds(rank, ranks);
             check_node_exchange(rank, ranks);
-            check_local_exchange(rank, ranks);
+            check_local_exchange<double>(rank, ranks);
+            check_local_exchange<std::complex<double>>(rank, ranks);
             check_cpu_halos(rank, ranks);
             check_cpu_policy(rank, ranks);
             check_cpu_closures<double>(rank, ranks);

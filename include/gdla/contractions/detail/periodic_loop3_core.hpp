@@ -429,9 +429,13 @@ constexpr std::size_t wx_capacity(int signs) {
     return (32u << 20) / sizeof(T) / signs;
 }
 
+inline std::size_t wx_shape_words(bool reverse, const RI::Shape_Vector& x, const RI::Shape_Vector& w) {
+    return x[1] * x[2] * w[reverse ? 0 : 1];
+}
+
 template<class T>
 std::size_t wx_words(bool reverse,const RI::Tensor<T>& x,const RI::Tensor<T>& w) {
-    return x.shape[1] * x.shape[2] * w.shape[reverse ? 0 : 1];
+    return wx_shape_words(reverse, x.shape, w.shape);
 }
 
 // The Close21/12 walk emits a contiguous run for each W. Cut only
@@ -452,13 +456,16 @@ std::size_t wx_panel_end(Stage stage,const std::vector<Term>& terms,
     return end;
 }
 
+inline constexpr std::size_t exx_panel_terms = 8192;
+inline constexpr std::size_t exx_serial_wx_runs = 64;
+
 // With all inputs resident, compute across adjacent EXX panels within
 // the same MPI round. Bound grouping metadata and keep complete W runs
 // together, subject to the independent 32 MiB packing limit.
 template<class T, class Get>
 std::size_t exx_panel_end(Stage stage, const std::vector<Term>& terms,
                           std::size_t begin, std::size_t end, bool combine, const Get& get) {
-    const auto limit = combine ? 8192u : gw_local_panel(stage, terms.size());
+    const auto limit = combine ? exx_panel_terms : gw_local_panel(stage, terms.size());
     auto next = begin + std::min(limit, end - begin);
     if (operands(stage).reuse != Reuse::WX) return next;
     if (combine) {
@@ -468,7 +475,7 @@ std::size_t exx_panel_end(Stage stage, const std::vector<Term>& terms,
         std::size_t runs = 0;
         for (next = begin; next < end; ++next) {
             if (next > begin && terms[next-1].input[1] == terms[next].input[1]) continue;
-            if (++runs > 64) break;
+            if (++runs > exx_serial_wx_runs) break;
         }
     }
     return wx_panel_end<T>(stage, terms, begin, next, 1, get);
@@ -499,6 +506,34 @@ struct WxPanel {
         }
     }
 };
+
+// Both the cold stream and the cached EXX schedule assign one worker
+// per output and share packed products within the same OpenMP team.
+template<class T, class Compute>
+void run_cpu_tasks(const WxPanel<T>& panel, bool reverse, [[maybe_unused]] bool split, std::size_t count,
+                   const Compute& compute) {
+    std::exception_ptr pack_error;
+    std::exception_ptr worker_error;
+    #pragma omp parallel if(split || !panel.jobs.empty())
+    {
+        if (!panel.jobs.empty()) panel.pack(reverse, pack_error);
+        ProductScratch<T> scratch, other_scratch;
+        #pragma omp for schedule(dynamic) nowait
+        for (std::size_t ti = 0; ti < count; ++ti) {
+            if (pack_error) continue;
+            try {
+                compute(ti, scratch, other_scratch);
+            } catch (...) {
+                #pragma omp critical(gdla_periodic_loop3_cpu_failure)
+                {
+                    if (!worker_error) worker_error = std::current_exception();
+                }
+            }
+        }
+    }
+    if (pack_error) std::rethrow_exception(pack_error);
+    if (worker_error) std::rethrow_exception(worker_error);
+}
 
 // As on the resident GPU path, each W key determines X in Close21/12.
 // Build a read-only panel before distributing outputs across workers.
