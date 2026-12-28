@@ -433,7 +433,7 @@ void check_local_schedule() {
         for (int x : {-1, 0, 1}) blocks[key(i,j,{x,0,0})] = 0;
     const auto weight = [](const Key& w) -> std::size_t { return w[0] == 1 ? 7 : 2; };
     const auto words = [&](const Term& t) { return weight(t.input[1]); };
-    CpuLocalStage right;
+    CpuLocalStage right, pair;
     for (const auto stage : gw_stages) {
         std::vector<Term> input;
         using Products = std::map<Key, std::vector<std::array<Key,3>>>;
@@ -485,6 +485,31 @@ void check_local_schedule() {
         if (operands(stage).reuse == Reuse::WX && !(packed && oversized))
             throw std::runtime_error("Missing EXX packing coverage");
         if (actual != expected) throw std::runtime_error("CPU EXX schedule changed a product or sum order");
+        if (stage == Stage::Pair11) pair = std::move(full);
+        if (stage == Stage::Close11) {
+            const auto shape = [](const Key&) { return RI::Shape_Vector{1,1,2}; };
+            auto small_row = full;
+            small_row.group_rows(pair, shape, 1u << 20, 29);
+            full.group_rows(pair, shape, 1u << 20, 60);
+            const auto& rows = full.rows;
+            if (small_row.rows.ready || !rows.ready || rows.width != 30 || rows.batches.size() != 3)
+                throw std::runtime_error("Invalid Pair11 row budget");
+            std::size_t first = 0, task = 0;
+            for (const auto& batch : rows.batches) {
+                for (; task < batch.close_end; ++task) {
+                    const auto ti = rows.close[task];
+                    const auto start = ti ? full.tasks[ti-1].step_end : 0;
+                    for (auto j = start; j < full.tasks[ti].step_end; ++j) {
+                        const auto id = full.steps[j].first;
+                        const auto pos = first + rows.slots.at(full.sources.at(id));
+                        if (pos >= batch.build_end ||
+                            pair.keys[3][pair.tasks[rows.build.at(pos)].output] != full.keys[0][id])
+                            throw std::runtime_error("Wrong Pair11 row for a Close11 product");
+                    }
+                }
+                first = batch.build_end;
+            }
+        }
         if (stage == Stage::RightCG) right = std::move(full);
         if (stage == Stage::Close12) {
             if (full.link(right, 1u << 20)) throw std::runtime_error("Streamed an oversized W*Y");
@@ -676,8 +701,8 @@ void check_local_exchange(int rank, int ranks) {
         auto actual = solver.apply(d);
         compare_local(actual, expected);
         if ((step == 1 || step == 3 || step == 5 || step == 7) &&
-            solver.last_plan().streamed_groups != 1)
-            throw std::runtime_error("Warm EXX did not stream RightCG");
+            solver.last_plan().streamed_groups != 2)
+            throw std::runtime_error("Warm EXX did not stream RightCG and Pair11");
         if ((step == 0 || step == 6) && solver.last_plan().streamed_groups)
             throw std::runtime_error("Streamed a stale EXX plan");
         if ((step == 3 || step == 5 || step == 7) && panel_sends)

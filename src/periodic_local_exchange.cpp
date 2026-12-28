@@ -99,7 +99,7 @@ std::size_t CpuLocalStage::bytes() const {
     std::size_t n = steps.capacity()*sizeof(Step) + tasks.capacity()*sizeof(Task)
                   + panels.capacity()*sizeof(Panel);
     for (const auto& table : keys) n += table.capacity()*sizeof(Key);
-    return n + sources.capacity()*sizeof(Index);
+    return n + sources.capacity()*sizeof(Index) + rows.bytes();
 }
 
 bool CpuLocalStage::link(const CpuLocalStage& build, std::size_t limit) {
@@ -119,6 +119,58 @@ bool CpuLocalStage::link(const CpuLocalStage& build, std::size_t limit) {
     }
     sources = std::move(matched);
     return true;
+}
+
+std::size_t CpuLocalStage::Rows::bytes() const {
+    return batches.capacity()*sizeof(Batch)
+         + (build.capacity() + close.capacity() + slots.capacity())*sizeof(Index);
+}
+
+void CpuLocalStage::group_rows(const CpuLocalStage& build,
+                               const std::function<RI::Shape_Vector(const Key&)>& shape,
+                               std::size_t limit, std::size_t words) {
+    if (!link(build, limit)) return;
+    const auto count_limit = (limit - bytes()) / sizeof(Index);
+    if (tasks.size() > count_limit || build.tasks.size() > (count_limit - tasks.size()) / 2) return;
+
+    struct Row {
+        std::vector<Index> build, close;
+        std::size_t words = 0;
+    };
+    std::map<int, Row> by_atom;
+    for (Index i = 0; i < build.tasks.size(); ++i) {
+        const auto& k = build.keys[3][build.tasks[i].output];
+        auto& row = by_atom[k[0]];
+        const auto size = std::size_t(count(shape(k)));
+        if (size > words - row.words) return;
+        row.words += size;
+        row.build.push_back(i);
+    }
+    for (Index i = 0; i < tasks.size(); ++i)
+        by_atom.at(keys[3][tasks[i].output][0]).close.push_back(i);
+
+    Rows next;
+    next.build.reserve(build.tasks.size());
+    next.close.reserve(tasks.size());
+    next.slots.resize(build.tasks.size());
+    std::size_t used = 0;
+    Index slot = 0;
+    for (const auto& [atom, row] : by_atom) {
+        if (next.batches.empty() || row.words > words - used) {
+            next.batches.push_back({});
+            slot = 0;
+            used = 0;
+        }
+        used += row.words;
+        for (const auto i : row.build) next.slots[i] = slot++;
+        next.width = std::max(next.width, slot);
+        next.build.insert(next.build.end(), row.build.begin(), row.build.end());
+        next.close.insert(next.close.end(), row.close.begin(), row.close.end());
+        next.batches.back() = {static_cast<Index>(next.build.size()), static_cast<Index>(next.close.size()), atom};
+    }
+    if (next.bytes() > limit - bytes()) return;
+    next.ready = true;
+    rows = std::move(next);
 }
 
 void CpuLocalStage::capture(Stage stage, const std::vector<Term>& terms, std::size_t limit,

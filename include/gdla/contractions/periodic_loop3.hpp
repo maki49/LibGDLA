@@ -2084,6 +2084,10 @@ private:
                     if (stg == Stage::Close12 && !exchange->shared_left)
                         schedule->link(exchange->stages[static_cast<std::size_t>(Stage::RightCG)],
                                        bytes / gw_stages.size());
+                    if (stg == Stage::Close11)
+                        schedule->group_rows(exchange->stages[static_cast<std::size_t>(Stage::Pair11)],
+                                             op_shapes[0], bytes / gw_stages.size(),
+                                             std::min(stage_words, wx_capacity<T>(1)));
                 }
                 if (whole && ranks_ > 1 && stg == Stage::Close22 && (cpu_exx_ || (cpu_transpose_ && partner))) {
                     closure_ops = ops;
@@ -2182,27 +2186,37 @@ private:
 
         // Require both plans and every external input before writing K.
         // Even a rank with no products participates in this decision.
-        auto stream_right = [&](const ActivePattern& p) {
-            const auto& spec = interms[p.right_id];
+        auto stream_group = [&](const ActivePattern& p, int id) {
+            const auto& spec = interms[id];
+            const Stage stg = closure_stage(p.cp.topology);
             CpuReplay<T> build(exchange->stages[static_cast<std::size_t>(spec.stage)], spec.stage);
-            CpuReplay<T> close(exchange->stages[static_cast<std::size_t>(Stage::Close12)], Stage::Close12);
+            CpuReplay<T> close(exchange->stages[static_cast<std::size_t>(stg)], stg);
+            const bool pair = stg == Stage::Close11;
             int covered = 0;
             verdict.run([&] {
-                auto density = spec.m_in->operand();
+                if (!build.plan.ready || !close.plan.ready) return;
+                if (pair ? !close.plan.rows.ready : close.plan.sources.size() != close.plan.keys[0].size()) return;
+                if (!bind_input(build, 0, get_3d_store(spec.c_in, spec.axis_c), spec.c_in->operand(spec.axis_c))) return;
+                const auto* g = pair ? spec.g_in : spec.m_in;
+                auto density = g->operand();
                 density.copies = &copies;
-                covered = build.plan.ready && close.plan.ready &&
-                    close.plan.sources.size() == close.plan.keys[0].size() &&
-                    bind_input(build, 0, get_3d_store(spec.c_in, spec.axis_c), spec.c_in->operand(spec.axis_c)) &&
-                    bind_input(build, 1, spec.m_in->store, density) &&
-                    bind_input(close, 1, p.w->store, p.w->operand()) &&
-                    bind_input(close, 2, get_3d_store(p.a, p.cp.axis_a), p.a->operand(p.cp.axis_a));
+                if (!bind_input(build, operands(spec.stage).varying, g->store, density)) return;
+                if (pair) {
+                    covered = bind_input(build, 1, spec.m_in->store, spec.m_in->operand()) &&
+                              bind_input(close, 1, get_3d_store(p.b, p.cp.axis_b), p.b->operand(p.cp.axis_b));
+                } else {
+                    covered = bind_input(close, 1, p.w->store, p.w->operand()) &&
+                              bind_input(close, 2, get_3d_store(p.a, p.cp.axis_a), p.a->operand(p.cp.axis_a));
+                }
             });
             verdict.agree();
             MPI_Allreduce(MPI_IN_PLACE, &covered, 1, MPI_INT, MPI_MIN, comm_->value);
             if (!covered) return false;
             verdict.run([&] {
                 build.pack_coefficients();
-                close.run(bind_outputs(close.plan, result_store, out_shape), &build, &spec.shape_fn);
+                const auto outputs = bind_outputs(close.plan, result_store, out_shape);
+                if (pair) close.run_rows(outputs, build, spec.shape_fn);
+                else close.run(outputs, &build, &spec.shape_fn);
                 ++plan_stats_.streamed_groups;
             });
             verdict.agree();
@@ -2210,8 +2224,10 @@ private:
         };
 
         for (const auto& p : patterns) {
-            if (exchange && !derivative && cpu_halo_budget_ && !exchange->shared_left &&
-                p.right_id >= 0 && stream_right(p)) continue;
+            if (exchange && !derivative && cpu_halo_budget_) {
+                if (!exchange->shared_left && p.right_id >= 0 && stream_group(p, p.right_id)) continue;
+                if (p.pair_id >= 0 && stream_group(p, p.pair_id)) continue;
+            }
             ensure_interm(p.left_id);
             ensure_interm(p.right_id);
             ensure_interm(p.pair_id);

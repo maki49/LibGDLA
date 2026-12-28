@@ -32,6 +32,21 @@ struct CpuLocalStage {
     // Closure input index -> producer task. The two stages intern keys
     // independently and need not use the same order or even the same subset.
     std::vector<Index> sources;
+
+    // A producer and its closure have the same first atom. Keep whole
+    // rows together so each output is complete before its inputs expire.
+    struct Rows {
+        struct Batch { Index build_end, close_end; int last_atom; };
+        std::vector<Batch> batches;
+        std::vector<Index> build, close, slots;
+        Index width = 0;
+        bool ready = false;
+
+        std::size_t bytes() const;
+    } rows;
+    void group_rows(const CpuLocalStage& build, const std::function<RI::Shape_Vector(const Key&)>& shape,
+                    std::size_t limit, std::size_t words);
+
     bool link(const CpuLocalStage& build, std::size_t limit);
 
     const std::vector<Key>& input_keys(Stage stage, int slot) const {
@@ -86,6 +101,32 @@ struct CpuReplay {
                 product<T>(scratch, stage, second_keys[ids[1]], *inputs[0][ids[0]],
                            *inputs[1][ids[1]], third, out, nullptr, nullptr, c);
             }
+        }
+    }
+
+    void run_rows(const std::vector<Tile*>& outputs, const CpuReplay& build,
+                  const std::function<RI::Shape_Vector(const Key&)>& shape) {
+        const auto& rows = plan.rows;
+        std::vector<Tile> live(rows.width);
+        inputs[0].reserve(plan.sources.size());
+        for (auto source : plan.sources) inputs[0].push_back(&live[rows.slots[source]]);
+        std::size_t first_build = 0;
+        std::size_t first_close = 0;
+        for (const auto& batch : rows.batches) {
+            auto prepare = [&](std::size_t offset, ProductScratch<T>& scratch) {
+                const auto ti = rows.build[first_build + offset];
+                live[offset] = Tile(shape(build.plan.keys[3][build.plan.tasks[ti].output]));
+                build.sum(ti, live[offset], scratch, {}, 0);
+            };
+            run_cpu_tasks<T>(true, batch.build_end - first_build, prepare, batch.close_end - first_close,
+                            [&](std::size_t offset, ProductScratch<T>& scratch, ProductScratch<T>&) {
+                const auto ti = rows.close[first_close + offset];
+                sum(ti, *outputs[plan.tasks[ti].output], scratch, {}, 0);
+            });
+            // Drop the numerical storage while keeping all binding addresses stable.
+            for (std::size_t i = 0; i < batch.build_end - first_build; ++i) live[i].data.reset();
+            first_build = batch.build_end;
+            first_close = batch.close_end;
         }
     }
 
