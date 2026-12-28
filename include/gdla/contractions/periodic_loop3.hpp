@@ -2275,6 +2275,16 @@ private:
         }
     }
 
+    // A single worker has no team startup to amortize. Keep the
+    // smaller windows to avoid churning large temporary W*X buffers.
+    bool combine_exx_panels() const {
+#ifdef _OPENMP
+        return cpu_exx_ && default_panel_ && omp_get_max_threads() > 1;
+#else
+        return false;
+#endif
+    }
+
     template<class TargetShape>
     void run_batch_cpu(Stage stage, int nop, const std::vector<std::vector<Term>>& streams,
                        std::vector<periodic_detail::EvenSplit>& splits, std::size_t panels,
@@ -2397,17 +2407,20 @@ private:
             const auto real_c=std::is_same_v<T,std::complex<double>> && short_panels && coefficient_stage(stage)
                 ? pack_real_coefficients(streams[rank_],local.end(),splits[rank_].end(),get)
                 : RealCoefficients{};
-            for (std::size_t panel=0;panel<panels;++panel) {
-                auto begin=local.end();
-                const auto end=local.advance();
-                while (begin<end) {
-                    // Uncut, a panel above the packing limit would form W*X
-                    // again for every output.
-                    const auto next=default_panel_ && cache_gw_host_ && operands(stage).reuse==Reuse::WX
-                        ? wx_panel_end<T>(stage,streams[rank_],begin,end,other_target ? 2 : 1,get) : end;
+            const bool combine = staged && combine_exx_panels();
+            const auto batches = combine ? 1 : panels;
+            for (std::size_t batch = 0; batch < batches; ++batch) {
+                auto begin = local.end();
+                const auto end = combine ? splits[rank_].end() : local.advance();
+                while (begin < end) {
+                    auto next = end;
+                    if (combine)
+                        next = exx_panel_end<T>(stage, streams[rank_], begin, end, combine, get);
+                    else if (default_panel_ && cache_gw_host_ && operands(stage).reuse == Reuse::WX)
+                        next = wx_panel_end<T>(stage, streams[rank_], begin, end, other_target ? 2 : 1, get);
                     compute_panel_cpu(stage,nop,streams[rank_],begin,next,result,out_shape,
                                       other_target,direct,real_c,short_panels || staged,get);
-                    begin=next;
+                    begin = next;
                 }
             }
             for (auto& sign : received)
@@ -2452,21 +2465,9 @@ private:
             schedule.expand(nop, terms);
             const auto real_c = std::is_same_v<T,std::complex<double>> && coefficient_stage(stage)
                 ? pack_real_coefficients(terms, 0, terms.size(), get) : RealCoefficients{};
-            const bool wx = operands(stage).reuse == Reuse::WX;
-            const auto width = gw_local_panel(stage, terms.size());
+            const bool combine = combine_exx_panels();
             for (std::size_t begin = 0; begin < terms.size();) {
-                auto end = std::min(terms.size(), begin + width);
-                if (wx) {
-                    // A fixed term count can leave only one or two independent
-                    // W*X products for the team. Group whole W runs, still
-                    // respecting the 32 MiB limit on packed products.
-                    std::size_t runs = 0;
-                    for (end = begin; end < terms.size(); ++end) {
-                        if (end != begin && terms[end-1].input[1] == terms[end].input[1]) continue;
-                        if (++runs > 64) break;
-                    }
-                    end = wx_panel_end<T>(stage, terms, begin, end, 1, get);
-                }
+                const auto end = exx_panel_end<T>(stage, terms, begin, terms.size(), combine, get);
                 compute_panel_cpu(stage, nop, terms, begin, end, target, out_shape,
                                   nullptr, direct, real_c, true, get);
                 begin = end;
@@ -2488,15 +2489,21 @@ private:
                            [[maybe_unused]] bool short_panels, const Get& get) const {
         using namespace periodic_detail;
         if (begin == end) return;
-        std::map<Key, std::vector<const Term*>> groups;
-        for (auto i=begin;i<end;++i) groups[terms[i].out].push_back(&terms[i]);
+        // Each output belongs to one worker. Preserve the product order
+        // within a block without constructing and copying a second task list.
         struct Task { Tile* first; Tile* second; std::vector<const Term*> terms; };
         std::vector<Task> tasks;
-        tasks.reserve(groups.size());
-        for (auto& [k, terms] : groups) {
-            auto& target = result.local.try_emplace(k, out_shape(k)).first->second;
-            Tile* second = other_target ? &other_target->try_emplace(k, target.shape).first->second : nullptr;
-            tasks.push_back({&target, second, std::move(terms)});
+        std::unordered_map<Key, std::size_t, KeyHash> index;
+        index.reserve(std::min(end - begin, result.owner.size()));
+        for (auto i = begin; i < end; ++i) {
+            const auto& k = terms[i].out;
+            const auto [it, fresh] = index.try_emplace(k, tasks.size());
+            if (fresh) {
+                auto& target = result.local.try_emplace(k, out_shape(k)).first->second;
+                Tile* second = other_target ? &other_target->try_emplace(k, target.shape).first->second : nullptr;
+                tasks.push_back({&target, second, {}});
+            }
+            tasks[it->second].terms.push_back(&terms[i]);
         }
         // Keep the outer team active even on a short tail so OpenMP BLAS
         // does not start a full team for every small product.
@@ -2509,14 +2516,18 @@ private:
         const bool reverse = stage == Stage::Close12;
         // A panel can have fewer outputs than workers while still sharing
         // W*X across several of those outputs.
-        const auto wx = shared_wx_panel<T>(stage, tasks, get, other_target ? 2 : 1,
-                                           cache_gw_host_ && tasks.size() > 1);
+        const auto panel = shared_wx_panel<T>(stage, tasks, get, other_target ? 2 : 1,
+                                             cache_gw_host_ && tasks.size() > 1);
+        const auto& wx = panel.blocks;
+        std::exception_ptr pack_error;
         std::exception_ptr worker_error;
         #pragma omp parallel if(split || !wx.empty())
         {
+            if (!wx.empty()) panel.pack(reverse, pack_error);
             ProductScratch<T> scratch, other_scratch;
-            #pragma omp for schedule(dynamic)
+            #pragma omp for schedule(dynamic) nowait
             for (std::size_t ti = 0; ti < tasks.size(); ++ti) {
+                if (pack_error) continue;
                 try {
                     auto& [target, second, terms] = tasks[ti];
                     for (const Term* t : terms) {
@@ -2551,6 +2562,7 @@ private:
                 }
             }
         }
+        if (pack_error) std::rethrow_exception(pack_error);
         if (worker_error) std::rethrow_exception(worker_error);
     }
 

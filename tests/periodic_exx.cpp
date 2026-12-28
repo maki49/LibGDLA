@@ -405,6 +405,26 @@ void check_cpu_policy(int rank, int ranks) {
                          << off << '/' << neither << '/' << only_dc << '/' << only_dv << '/' << both << std::endl;
 }
 
+void check_exx_panels() {
+    // A communication round ends inside a W run. Do not read beyond
+    // the resident input range even if the next panel shares its key.
+    std::vector<Term> terms(9000);
+    for (int i = 0; i < 9000; ++i) terms[i].input[1][0] = i / 3;
+    RI::Tensor<double> x({1, 1, 1});
+    RI::Tensor<double> w({1, 1});
+    auto get = [&](int slot, const Key&) -> const auto& { return slot ? w : x; };
+    if (exx_panel_end<double>(Stage::LeftCG, terms, 0, 9000, true, get) != 8192 ||
+        exx_panel_end<double>(Stage::Close21, terms, 0, 9000, true, get) != 8193 ||
+        exx_panel_end<double>(Stage::Close21, terms, 0, 9000, false, get) != 192 ||
+        exx_panel_end<double>(Stage::Close12, terms, 0, 8192, true, get) != 8192)
+        throw std::runtime_error("Incorrect EXX compute panel boundary");
+    // A 16 MiB packed product permits two distinct W keys per panel.
+    x = RI::Tensor<double>({1, 128, 128});
+    w = RI::Tensor<double>({128, 128});
+    if (exx_panel_end<double>(Stage::Close21, terms, 3, 9000, true, get) != 9)
+        throw std::runtime_error("EXX compute panel exceeded W*X budget");
+}
+
 void check_local_schedule() {
     std::vector<Term> input;
     for (int i = 0; i < 8; ++i)
@@ -863,6 +883,7 @@ int main(int argc, char** argv) {
         bool gpu = argc == 2 && std::string(argv[1]) == "--gpu";
         if (!gpu) {
             check_cpu_halo_coverage();
+            check_exx_panels();
             check_local_schedule();
             check_exchange_rounds(rank, ranks);
             check_node_exchange(rank, ranks);
