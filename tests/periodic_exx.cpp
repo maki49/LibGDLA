@@ -433,6 +433,7 @@ void check_local_schedule() {
         for (int x : {-1, 0, 1}) blocks[key(i,j,{x,0,0})] = 0;
     const auto weight = [](const Key& w) -> std::size_t { return w[0] == 1 ? 7 : 2; };
     const auto words = [&](const Term& t) { return weight(t.input[1]); };
+    CpuLocalStage right;
     for (const auto stage : gw_stages) {
         std::vector<Term> input;
         using Products = std::map<Key, std::vector<std::array<Key,3>>>;
@@ -484,6 +485,18 @@ void check_local_schedule() {
         if (operands(stage).reuse == Reuse::WX && !(packed && oversized))
             throw std::runtime_error("Missing EXX packing coverage");
         if (actual != expected) throw std::runtime_error("CPU EXX schedule changed a product or sum order");
+        if (stage == Stage::RightCG) right = std::move(full);
+        if (stage == Stage::Close12) {
+            if (full.link(right, 1u << 20)) throw std::runtime_error("Streamed an oversized W*Y");
+            CpuLocalStage close;
+            close.capture(stage, input, 1u << 20, true, 14, words);
+            if (close.panels.size() < 2 || close.link(right, close.bytes()) ||
+                !close.sources.empty() || !close.link(right, 1u << 20))
+                throw std::runtime_error("Invalid RightCG streaming budget");
+            for (std::size_t i = 0; i < close.keys[0].size(); ++i)
+                if (right.keys[3].at(right.tasks.at(close.sources.at(i)).output) != close.keys[0][i])
+                    throw std::runtime_error("Wrong RightCG producer for a reversed W run");
+        }
     }
 }
 
@@ -662,6 +675,11 @@ void check_local_exchange(int rank, int ranks) {
         panel_sends = density_words = partial_words = 0;
         auto actual = solver.apply(d);
         compare_local(actual, expected);
+        if ((step == 1 || step == 3 || step == 5 || step == 7) &&
+            solver.last_plan().streamed_groups != 1)
+            throw std::runtime_error("Warm EXX did not stream RightCG");
+        if ((step == 0 || step == 6) && solver.last_plan().streamed_groups)
+            throw std::runtime_error("Streamed a stale EXX plan");
         if ((step == 3 || step == 5 || step == 7) && panel_sends)
             throw std::runtime_error("Unnecessary warm geometry transfer");
         if (step != 1) continue;

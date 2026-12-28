@@ -99,7 +99,26 @@ std::size_t CpuLocalStage::bytes() const {
     std::size_t n = steps.capacity()*sizeof(Step) + tasks.capacity()*sizeof(Task)
                   + panels.capacity()*sizeof(Panel);
     for (const auto& table : keys) n += table.capacity()*sizeof(Key);
-    return n;
+    return n + sources.capacity()*sizeof(Index);
+}
+
+bool CpuLocalStage::link(const CpuLocalStage& build, std::size_t limit) {
+    if (!ready || !build.ready || oversized || bytes() > limit ||
+        keys[0].size() > (limit - bytes()) / sizeof(Index)) return false;
+    std::unordered_map<Key, Index, KeyHash> producer;
+    producer.reserve(build.tasks.size());
+    for (Index i = 0; i < build.tasks.size(); ++i)
+        producer.emplace(build.keys[3][build.tasks[i].output], i);
+    std::vector<Index> matched;
+    matched.reserve(keys[0].size());
+    if (matched.capacity() > (limit - bytes()) / sizeof(Index)) return false;
+    for (const auto& k : keys[0]) {
+        const auto it = producer.find(k);
+        if (it == producer.end()) return false;
+        matched.push_back(it->second);
+    }
+    sources = std::move(matched);
+    return true;
 }
 
 void CpuLocalStage::capture(Stage stage, const std::vector<Term>& terms, std::size_t limit,
@@ -184,6 +203,7 @@ void CpuLocalStage::capture(Stage stage, const std::vector<Term>& terms, std::si
         }
         if (remaining < sizeof(Panel)) return;
         remaining -= sizeof(Panel);
+        if (words > capacity) next.oversized = true;
         const bool pack = wx && words <= capacity && end - begin < count && next.tasks.size() - first_task > 1;
         const auto wx_end = wx ? static_cast<Index>(end) : 0;
         next.panels.push_back({static_cast<Index>(next.tasks.size()), wx_end, pack});

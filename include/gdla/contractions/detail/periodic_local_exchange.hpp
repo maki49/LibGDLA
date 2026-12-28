@@ -28,6 +28,11 @@ struct CpuLocalStage {
     std::vector<Task> tasks;
     std::vector<Panel> panels;
     bool attempted = false, ready = false;
+    bool oversized = false;
+    // Closure input index -> producer task. The two stages intern keys
+    // independently and need not use the same order or even the same subset.
+    std::vector<Index> sources;
+    bool link(const CpuLocalStage& build, std::size_t limit);
 
     const std::vector<Key>& input_keys(Stage stage, int slot) const {
         if (stage == Stage::Pair11 && slot == 2) return keys[1];
@@ -40,60 +45,81 @@ struct CpuLocalStage {
                  const std::function<std::size_t(const Term&)>& wx_size);
 };
 
-// Only bindings and scratch space are call-local. Keep the cached
-// schedule independent of the values and lifetimes of all operands.
+// Bind current values for one call, including the optional real-C fast
+// path. The full and streamed paths both sum terms in original order.
 template<class T>
-void replay_cpu_products(const CpuLocalStage& schedule, Stage stage,
-                         const std::array<std::vector<const RI::Tensor<T>*>, 3>& inputs,
-                         const std::vector<RI::Tensor<T>*>& outputs) {
-    const int nop = operands(stage).count;
+struct CpuReplay {
+    using Tile = RI::Tensor<T>;
+    const CpuLocalStage& plan;
+    Stage stage;
+    std::array<std::vector<const Tile*>, 3> inputs;
     std::vector<std::vector<double>> real;
-    if constexpr (std::is_same_v<T, std::complex<double>>) {
-        if (stage == Stage::LeftCG || stage == Stage::RightCG || stage == Stage::Pair11) {
-            std::size_t words = (32u << 20) / sizeof(double);
-            real.resize(inputs[0].size());
-            for (std::size_t i = 0; i < real.size(); ++i)
-                if (!pack_real_tile(*inputs[0][i], real[i], words)) {
-                    real.clear();
-                    break;
-                }
-        }
-    }
-    const bool reverse = stage == Stage::Close12;
-    const auto& second_keys = schedule.input_keys(stage, 1);
-    std::size_t first_task = 0;
-    std::size_t first_wx = 0;
-    for (const auto& batch : schedule.panels) {
-        WxPanel<T> panel;
-        std::vector<std::vector<T>> packed;
-        if (batch.pack) {
-            packed.resize(batch.wx_end - first_wx);
-            panel.jobs.reserve(packed.size());
-            for (auto i = first_wx; i < batch.wx_end; ++i)
-                panel.jobs.push_back({inputs[0][i], inputs[1][i], &packed[i - first_wx]});
-        }
-        run_cpu_tasks(panel, reverse, true, batch.task_end - first_task,
-                      [&](std::size_t offset, ProductScratch<T>& scratch, ProductScratch<T>&) {
-            const auto ti = first_task + offset;
-            const auto& task = schedule.tasks[ti];
-            auto& out = *outputs[task.output];
-            const auto begin = ti ? schedule.tasks[ti-1].step_end : 0;
-            for (auto i = begin; i < task.step_end; ++i) {
-                const auto ids = schedule.steps[i].inputs(stage, task.output);
-                const auto* third = nop == 3 ? inputs[2][ids[2]] : nullptr;
-                if (batch.pack) {
-                    close_wx(reverse, packed[ids[0] - first_wx], *third, out);
-                } else {
-                    const auto* c = real.empty() ? nullptr : real[ids[0]].data();
-                    product<T>(scratch, stage, second_keys[ids[1]], *inputs[0][ids[0]],
-                               *inputs[1][ids[1]], third, out, nullptr, nullptr, c);
-                }
+
+    CpuReplay(const CpuLocalStage& p, Stage s) : plan(p), stage(s) {}
+
+    void pack_coefficients() {
+        if constexpr (std::is_same_v<T, std::complex<double>>) {
+            if (stage == Stage::LeftCG || stage == Stage::RightCG || stage == Stage::Pair11) {
+                std::size_t words = (32u << 20) / sizeof(double);
+                real.resize(inputs[0].size());
+                for (std::size_t i = 0; i < real.size(); ++i)
+                    if (!pack_real_tile(*inputs[0][i], real[i], words)) {
+                        real.clear();
+                        break;
+                    }
             }
-        });
-        first_task = batch.task_end;
-        first_wx = batch.wx_end;
+        }
     }
-}
+
+    void sum(std::size_t ti, Tile& out, ProductScratch<T>& scratch,
+             const std::vector<std::vector<T>>& packed, std::size_t first_wx) const {
+        const auto& task = plan.tasks[ti];
+        const auto& second_keys = plan.input_keys(stage, 1);
+        const auto begin = ti ? plan.tasks[ti-1].step_end : 0;
+        for (auto i = begin; i < task.step_end; ++i) {
+            const auto ids = plan.steps[i].inputs(stage, task.output);
+            const auto* third = operands(stage).count == 3 ? inputs[2][ids[2]] : nullptr;
+            if (!packed.empty()) {
+                close_wx(stage == Stage::Close12, packed[ids[0] - first_wx], *third, out);
+            } else {
+                const auto* c = real.empty() ? nullptr : real[ids[0]].data();
+                product<T>(scratch, stage, second_keys[ids[1]], *inputs[0][ids[0]],
+                           *inputs[1][ids[1]], third, out, nullptr, nullptr, c);
+            }
+        }
+    }
+
+    // Each RightCG result Y belongs to exactly one reversed W run.
+    // Form Y and pack W*Y on the same worker, retaining only the packed
+    // panel until all its output tasks finish. Other stages read X normally.
+    using Shape = std::function<RI::Shape_Vector(const Key&)>;
+    void run(const std::vector<Tile*>& outputs, const CpuReplay* right, const Shape* shape) const {
+        std::size_t first_task = 0;
+        std::size_t first_wx = 0;
+        for (const auto& batch : plan.panels) {
+            std::vector<std::vector<T>> packed;
+            if (batch.pack || right) packed.resize(batch.wx_end - first_wx);
+            auto prepare = [&](std::size_t offset, ProductScratch<T>& scratch) {
+                const auto i = first_wx + offset;
+                if (right) {
+                    Tile y((*shape)(plan.keys[0][i]));
+                    right->sum(plan.sources[i], y, scratch, {}, 0);
+                    pack_wx(true, y, *inputs[1][i], scratch.temporary, packed[offset]);
+                } else {
+                    pack_wx(stage == Stage::Close12, *inputs[0][i], *inputs[1][i],
+                            scratch.temporary, packed[offset]);
+                }
+            };
+            run_cpu_tasks<T>(true, packed.size(), prepare, batch.task_end - first_task,
+                            [&](std::size_t offset, ProductScratch<T>& scratch, ProductScratch<T>&) {
+                const auto ti = first_task + offset;
+                sum(ti, *outputs[plan.tasks[ti].output], scratch, packed, first_wx);
+            });
+            first_task = batch.task_end;
+            first_wx = batch.wx_end;
+        }
+    }
+};
 
 // Derivatives use subsets of the four closures and can differentiate
 // either coefficient. Close21 and Close22 share the same left product.

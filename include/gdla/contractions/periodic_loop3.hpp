@@ -2081,6 +2081,9 @@ private:
                         const auto w = op_shapes[1](t.input[1]);
                         return wx_shape_words(stg == Stage::Close12, x, w);
                     });
+                    if (stg == Stage::Close12 && !exchange->shared_left)
+                        schedule->link(exchange->stages[static_cast<std::size_t>(Stage::RightCG)],
+                                       bytes / gw_stages.size());
                 }
                 if (whole && ranks_ > 1 && stg == Stage::Close22 && (cpu_exx_ || (cpu_transpose_ && partner))) {
                     closure_ops = ops;
@@ -2177,7 +2180,38 @@ private:
             }
         };
 
+        // Require both plans and every external input before writing K.
+        // Even a rank with no products participates in this decision.
+        auto stream_right = [&](const ActivePattern& p) {
+            const auto& spec = interms[p.right_id];
+            CpuReplay<T> build(exchange->stages[static_cast<std::size_t>(spec.stage)], spec.stage);
+            CpuReplay<T> close(exchange->stages[static_cast<std::size_t>(Stage::Close12)], Stage::Close12);
+            int covered = 0;
+            verdict.run([&] {
+                auto density = spec.m_in->operand();
+                density.copies = &copies;
+                covered = build.plan.ready && close.plan.ready &&
+                    close.plan.sources.size() == close.plan.keys[0].size() &&
+                    bind_input(build, 0, get_3d_store(spec.c_in, spec.axis_c), spec.c_in->operand(spec.axis_c)) &&
+                    bind_input(build, 1, spec.m_in->store, density) &&
+                    bind_input(close, 1, p.w->store, p.w->operand()) &&
+                    bind_input(close, 2, get_3d_store(p.a, p.cp.axis_a), p.a->operand(p.cp.axis_a));
+            });
+            verdict.agree();
+            MPI_Allreduce(MPI_IN_PLACE, &covered, 1, MPI_INT, MPI_MIN, comm_->value);
+            if (!covered) return false;
+            verdict.run([&] {
+                build.pack_coefficients();
+                close.run(bind_outputs(close.plan, result_store, out_shape), &build, &spec.shape_fn);
+                ++plan_stats_.streamed_groups;
+            });
+            verdict.agree();
+            return true;
+        };
+
         for (const auto& p : patterns) {
+            if (exchange && !derivative && cpu_halo_budget_ && !exchange->shared_left &&
+                p.right_id >= 0 && stream_right(p)) continue;
             ensure_interm(p.left_id);
             ensure_interm(p.right_id);
             ensure_interm(p.pair_id);
@@ -2433,42 +2467,52 @@ private:
         });
     }
 
-    // A warm action only needs its own products. Rebind every distinct
-    // input key, including a freshly screened D. If even one rank needs
-    // a new C/V tile the original collective planner supplies the misses.
+    // Rebind each distinct key to this call's values. A streamed closure
+    // omits slot zero because its producer supplies that operand directly.
+    static bool bind_input(periodic_detail::CpuReplay<T>& replay, int slot,
+                           const Store& op, const OpShape& shape) {
+        const auto& keys = replay.plan.input_keys(replay.stage, slot);
+        auto& tiles = replay.inputs[slot];
+        tiles.reserve(keys.size());
+        for (const auto& k : keys) {
+            const auto it = op.local.find(k);
+            const Tile* tile = it == op.local.end() ? nullptr : &it->second;
+            if (!tile && shape.copies) tile = &shape.copies->at(k);
+            if (!tile && shape.halo) tile = shape.halo->find(k);
+            if (!tile) return false;
+            tiles.push_back(tile);
+        }
+        return true;
+    }
+
+    template<class TargetShape>
+    static std::vector<Tile*> bind_outputs(const periodic_detail::CpuLocalStage& schedule,
+                                           Store& target, const TargetShape& out_shape) {
+        std::vector<Tile*> outputs;
+        outputs.reserve(schedule.keys[3].size());
+        for (const auto& k : schedule.keys[3])
+            outputs.push_back(&target.local.try_emplace(k, out_shape(k)).first->second);
+        return outputs;
+    }
+
+    // If even one rank needs a new C/V tile, the original collective
+    // planner supplies any missing inputs.
     template<class TargetShape>
     bool replay_local_stage(const periodic_detail::CpuLocalStage& schedule, Stage stage, int nop,
                             const std::array<const Store*, 3>& ops, const std::array<OpShape, 3>& shapes,
                             Store& target, const TargetShape& out_shape, periodic_detail::Verdict& verdict) {
-        using namespace periodic_detail;
-        std::array<std::vector<const Tile*>, 3> inputs;
+        periodic_detail::CpuReplay<T> replay(schedule, stage);
         int covered = schedule.ready;
         verdict.run([&] {
-            for (int i = 0; i < nop && covered; ++i) {
-                const auto& keys = schedule.input_keys(stage, i);
-                inputs[i].reserve(keys.size());
-                for (const auto& k : keys) {
-                    const auto& op = *ops[i];
-                    const auto& shape = shapes[i];
-                    const auto it = op.local.find(k);
-                    const Tile* tile = it == op.local.end() ? nullptr : &it->second;
-                    if (!tile && shape.copies) tile = &shape.copies->at(k);
-                    if (!tile && shape.halo) tile = shape.halo->find(k);
-                    if (!tile) { covered = 0; break; }
-                    inputs[i].push_back(tile);
-                }
-            }
+            for (int i = 0; i < nop && covered; ++i)
+                covered = bind_input(replay, i, *ops[i], shapes[i]);
         });
         verdict.agree();
         MPI_Allreduce(MPI_IN_PLACE, &covered, 1, MPI_INT, MPI_MIN, comm_->value);
         if (!covered) return false;
         verdict.run([&] {
-            std::vector<Tile*> outputs;
-            outputs.reserve(schedule.keys[3].size());
-            for (const auto& k : schedule.keys[3])
-                outputs.push_back(&target.local.try_emplace(k, out_shape(k)).first->second);
-
-            replay_cpu_products<T>(schedule, stage, inputs, outputs);
+            replay.pack_coefficients();
+            replay.run(bind_outputs(schedule, target, out_shape), nullptr, nullptr);
         });
         verdict.agree();
         return true;

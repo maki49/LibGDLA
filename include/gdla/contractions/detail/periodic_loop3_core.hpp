@@ -487,37 +487,31 @@ struct WxPanel {
     struct Job { const Tile* x; const Tile* w; std::vector<T>* packed; };
     std::map<Key, std::array<std::vector<T>, 2>> blocks;
     std::vector<Job> jobs;
+};
 
-    // Called collectively inside the output team. The worksharing
-    // barrier publishes all packed products before the first closure.
-    void pack(bool reverse, std::exception_ptr& error) const {
-        std::vector<T> tmp;
-        #pragma omp for schedule(dynamic)
-        for (std::size_t i = 0; i < jobs.size(); ++i) {
-            try {
-                const auto& job = jobs[i];
-                pack_wx(reverse, *job.x, *job.w, tmp, *job.packed);
-            } catch (...) {
-                #pragma omp critical(gdla_periodic_loop3_cpu_failure)
-                {
-                    if (!error) error = std::current_exception();
+// Prepare and consume a panel within a single team. The first barrier
+// publishes both packed blocks and any error before consumers run.
+template<class T, class Prepare, class Compute>
+void run_cpu_tasks([[maybe_unused]] bool split, std::size_t jobs, const Prepare& prepare,
+                   std::size_t count, const Compute& compute) {
+    std::exception_ptr pack_error;
+    std::exception_ptr worker_error;
+    #pragma omp parallel if(split || jobs)
+    {
+        ProductScratch<T> scratch, other_scratch;
+        if (jobs) {
+            #pragma omp for schedule(dynamic)
+            for (std::size_t i = 0; i < jobs; ++i) {
+                try {
+                    prepare(i, scratch);
+                } catch (...) {
+                    #pragma omp critical(gdla_periodic_loop3_cpu_failure)
+                    {
+                        if (!pack_error) pack_error = std::current_exception();
+                    }
                 }
             }
         }
-    }
-};
-
-// Both the cold stream and the cached EXX schedule assign one worker
-// per output and share packed products within the same OpenMP team.
-template<class T, class Compute>
-void run_cpu_tasks(const WxPanel<T>& panel, bool reverse, [[maybe_unused]] bool split, std::size_t count,
-                   const Compute& compute) {
-    std::exception_ptr pack_error;
-    std::exception_ptr worker_error;
-    #pragma omp parallel if(split || !panel.jobs.empty())
-    {
-        if (!panel.jobs.empty()) panel.pack(reverse, pack_error);
-        ProductScratch<T> scratch, other_scratch;
         #pragma omp for schedule(dynamic) nowait
         for (std::size_t ti = 0; ti < count; ++ti) {
             if (pack_error) continue;
@@ -533,6 +527,15 @@ void run_cpu_tasks(const WxPanel<T>& panel, bool reverse, [[maybe_unused]] bool 
     }
     if (pack_error) std::rethrow_exception(pack_error);
     if (worker_error) std::rethrow_exception(worker_error);
+}
+
+template<class T, class Compute>
+void run_cpu_tasks(const WxPanel<T>& panel, bool reverse, bool split, std::size_t count,
+                   const Compute& compute) {
+    run_cpu_tasks<T>(split, panel.jobs.size(), [&](std::size_t i, ProductScratch<T>& scratch) {
+        const auto& job = panel.jobs[i];
+        pack_wx(reverse, *job.x, *job.w, scratch.temporary, *job.packed);
+    }, count, compute);
 }
 
 // As on the resident GPU path, each W key determines X in Close21/12.
