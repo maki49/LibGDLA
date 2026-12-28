@@ -112,6 +112,18 @@ struct CpuReplay {
         }
     }
 
+    // Products accumulate into their destination. Only recycle storage
+    // of the exact length, never the contents of a previous contraction.
+    static void reset_tile(Tile& t, const RI::Shape_Vector& shape) {
+        const auto n = std::size_t(count(shape));
+        if (!t.data || t.data->size() != n) {
+            t = Tile(shape);
+        } else {
+            t.shape = shape;
+            std::fill_n(t.ptr(), n, T{});
+        }
+    }
+
     using Shape = std::function<RI::Shape_Vector(const Key&)>;
     void run_rows(const CpuReplay& build, const Shape& shape, std::vector<CpuReplay>& followers) {
         const auto& rows = plan.rows;
@@ -123,13 +135,17 @@ struct CpuReplay {
         };
         bind(*this);
         for (auto& consumer : followers) bind(consumer);
+        auto dims = [&](std::size_t index) {
+            const auto& task = build.plan.tasks[rows.build[index]];
+            return shape(build.plan.keys[3][task.output]);
+        };
         std::size_t first_build = 0;
         std::size_t first_close = 0;
         for (std::size_t i = 0; i < rows.batches.size(); ++i) {
             const auto& batch = rows.batches[i];
             auto prepare = [&](std::size_t offset, ProductScratch<T>& scratch) {
                 const auto ti = rows.build[first_build + offset];
-                live[offset] = Tile(shape(build.plan.keys[3][build.plan.tasks[ti].output]));
+                reset_tile(live[offset], dims(first_build + offset));
                 build.sum(ti, live[offset], scratch, {}, 0);
             };
             run_cpu_tasks<T>(true, batch.build_end - first_build, prepare, batch.close_end - first_close,
@@ -142,11 +158,21 @@ struct CpuReplay {
                 const auto begin = i ? p.slice_ends[i-1] : 0;
                 consumer.run_panels(p.slices, begin, p.slice_ends[i], nullptr, nullptr);
             }
-            // Drop the numerical storage while keeping all binding addresses stable.
-            for (std::size_t i = 0; i < batch.build_end - first_build; ++i) live[i].data.reset();
+            // Release mismatched and unused slots before allocating any
+            // new tile. Kept slots already count against the next budget.
+            if (i + 1 < rows.batches.size()) {
+                const auto next = rows.batches[i+1].build_end;
+                for (std::size_t j = 0; j < batch.build_end - first_build; ++j) {
+                    const auto k = batch.build_end + j;
+                    if (k >= next || live[j].data->size() != std::size_t(count(dims(k))))
+                        live[j].data.reset();
+                }
+            }
             first_build = batch.build_end;
             first_close = batch.close_end;
         }
+        inputs[0].clear();
+        for (auto& consumer : followers) consumer.inputs[0].clear();
     }
 
     // Each RightCG result Y belongs to exactly one reversed W run.
@@ -160,10 +186,10 @@ struct CpuReplay {
             const auto& batch = panels[p];
             std::vector<std::vector<T>> packed;
             if (batch.pack || right) packed.resize(batch.wx_end - first_wx);
-            auto prepare = [&](std::size_t offset, ProductScratch<T>& scratch) {
+            auto prepare = [&, y = Tile{}](std::size_t offset, ProductScratch<T>& scratch) mutable {
                 const auto i = first_wx + offset;
                 if (right) {
-                    Tile y((*shape)(plan.keys[0][i]));
+                    reset_tile(y, (*shape)(plan.keys[0][i]));
                     right->sum(plan.sources[i], y, scratch, {}, 0);
                     pack_wx(true, y, *inputs[1][i], scratch.temporary, packed[offset]);
                 } else {

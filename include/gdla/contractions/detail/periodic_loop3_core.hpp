@@ -500,10 +500,12 @@ void run_cpu_tasks([[maybe_unused]] bool split, std::size_t jobs, const Prepare&
     {
         ProductScratch<T> scratch, other_scratch;
         if (jobs) {
+            // A preparation callback may own a worker-local numerical tile.
+            auto local_prepare = prepare;
             #pragma omp for schedule(dynamic)
             for (std::size_t i = 0; i < jobs; ++i) {
                 try {
-                    prepare(i, scratch);
+                    local_prepare(i, scratch);
                 } catch (...) {
                     #pragma omp critical(gdla_periodic_loop3_cpu_failure)
                     {

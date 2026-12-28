@@ -532,8 +532,11 @@ void check_streamed_left() {
     using Tiles = std::map<Key, Tile>;
     Directory blocks;
     Tiles c, w, d;
-    const auto shape = [](const Key&) { return RI::Shape_Vector{2,2,2}; };
-    const RI::Shape_Vector square{2,2};
+    // Different row widths force both release and reuse of storage
+    // slots. Two rows fit the first two batches, then a shorter tail.
+    const auto width = [](int i) -> std::size_t { return i == 1 || i == 2 ? 1 : 2; };
+    const auto shape = [&](const Key& k) { return RI::Shape_Vector{2,width(k[0]),width(k[1])}; };
+    const auto square = [&](const Key& k) { return RI::Shape_Vector{width(k[0]),width(k[1])}; };
     for (int i = 0; i < 5; ++i) for (int j = 0; j < 5; ++j)
         for (int r : {-1,0,1}) {
             const auto k = key(i, j, {r,0,0});
@@ -543,8 +546,8 @@ void check_streamed_left() {
                     tile.ptr()[m] = ((i + 3*j + r + seed*m) % 11 - 5) / 13.;
             };
             fill(c.try_emplace(k, shape(k)).first->second, 1);
-            fill(w.try_emplace(k, square).first->second, 2);
-            fill(d.try_emplace(k, square).first->second, 3);
+            fill(w.try_emplace(k, RI::Shape_Vector{2,2}).first->second, 2);
+            fill(d.try_emplace(k, square(k)).first->second, 3);
         }
 
     for (const bool conflict : {false,true}) {
@@ -557,7 +560,7 @@ void check_streamed_left() {
             });
             exchange.plan(stage).capture(stage, stream, 1u << 20, true, 7*8,
                                          [](const Term&) { return 8; });
-            exchange.connect(stage, shape, 1u << 20, 30*8);
+            exchange.connect(stage, shape, 1u << 20, 144);
         }
         const auto& reverse = exchange.plan(Stage::Close12);
         if (conflict) {
@@ -580,7 +583,7 @@ void check_streamed_left() {
             CpuReplay<double> op(exchange.plan(stage), stage);
             for (const auto& k : op.plan.input_keys(stage, 1)) op.inputs[1].push_back(&w.at(k));
             for (const auto& k : op.plan.keys[2]) op.inputs[2].push_back(&c.at(k));
-            for (const auto& k : op.plan.keys[3]) op.outputs.push_back(&target.try_emplace(k, square).first->second);
+            for (const auto& k : op.plan.keys[3]) op.outputs.push_back(&target.try_emplace(k, square(k)).first->second);
             return op;
         };
         for (const auto stage : {Stage::Close22, Stage::Close21, Stage::Close12}) {
@@ -592,7 +595,7 @@ void check_streamed_left() {
         std::vector<CpuReplay<double>> rest{bind(Stage::Close21, actual), bind(Stage::Close12, actual)};
         close.run_rows(build, shape, rest);
         for (const auto& [k,t] : ref)
-            if (!std::equal(t.ptr(), t.ptr()+4, actual.at(k).ptr()))
+            if (!std::equal(t.ptr(), t.ptr()+count(t.shape), actual.at(k).ptr()))
                 throw std::runtime_error("Streamed LeftCG changed the sum");
     }
 }

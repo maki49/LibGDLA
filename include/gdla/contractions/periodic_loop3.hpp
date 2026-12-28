@@ -1869,6 +1869,7 @@ private:
         // The full host plan already keys on C, V and D support and ownership.
         // A new density with identical keys can still change mirror eligibility.
         CpuExchangePlan* exchange = nullptr;
+        bool replay_exchange = false;
         // Derivative supports and signed subsets change between calls.
         // Leave the reusable forward plan intact across a force evaluation.
         std::optional<CpuExchangePlan> transient;
@@ -1895,6 +1896,8 @@ private:
                 });
                 verdict.agree();
                 saved = std::move(next);
+            } else {
+                replay_exchange = saved->stage_words && cpu_halo_budget_;
             }
             if (saved->stage_words) {
                 exchange = &*saved;
@@ -1972,7 +1975,7 @@ private:
             }
             auto* schedule = exchange && !derivative && cpu_halo_budget_
                 ? &exchange->plan(stg) : nullptr;
-            if (schedule && replay_local_stage(*schedule, stg, nop, ops, op_shapes, target,
+            if (replay_exchange && replay_local_stage(*schedule, stg, nop, ops, op_shapes, target,
                                                target_shape, verdict)) return;
             int resident = 0;
             std::size_t batches = 0;
@@ -2239,7 +2242,7 @@ private:
         // A real symmetric density can share the first producer with Close12.
         for (std::size_t index = 0; index < patterns.size(); ++index) {
             const auto& p = patterns[index];
-            if (exchange && !derivative && cpu_halo_budget_) {
+            if (replay_exchange) {
                 if (p.cp.topology == Topology::Close22 && stream_group(p, p.left_id)) {
                     index += exchange->shared_left ? 2 : 1;
                     continue;
