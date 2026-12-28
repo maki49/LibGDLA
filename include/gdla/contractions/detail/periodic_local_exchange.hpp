@@ -27,6 +27,26 @@ struct CpuClosures {
     bool close22 = false;
 };
 
+// The outer (unscreened) density can have different support, ownership
+// and values from the density used to build the intermediates.
+template<class T>
+T trace_block(const RI::Tensor<T>& d, const RI::Tensor<T>& h) {
+    T part{};
+    for (int i = 0, n = count(h.shape); i < n; ++i) {
+        if constexpr (std::is_same_v<T, double>) part += d.ptr()[i] * h.ptr()[i];
+        else part += std::conj(d.ptr()[i]) * h.ptr()[i];
+    }
+    return part;
+}
+
+template<class T>
+struct CpuForceTrace {
+    const Store<T>& outer;
+    int end;
+    std::map<int, T> partial;
+    bool materialized = false; // A signed subset fell back to output ownership.
+};
+
 // A rank needs a D block at most once across LeftCG, RightCG and Pair11.
 // Conversely, it sends one sum per K block across all four closures.
 // The plan owns only keys. D, partial K and packing buffers live for one call.
@@ -49,7 +69,7 @@ struct CpuExchangePlan {
 CpuExchangePlan plan_cpu_exchange(int rank, int ranks, Cell period, const Basis& ao, const Basis& aux,
                                   const Directory& a, const Directory& b, const Directory& v,
                                   const Directory& d, const CpuClosures& active,
-                                  const Directory& out, const std::set<Key>& skipped,
+                                  const Directory& out, const std::set<Key>& skipped, const Directory* outer,
                                   std::size_t workspace, const std::vector<int>& nodes);
 
 // Both ends traverse the same key order. Validate and allocate before

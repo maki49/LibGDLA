@@ -153,6 +153,9 @@ void verify(int rank, int ranks, bool gpu, bool real = false) {
         compare(solver.dHs[i][j], ref.dHs[i][j], err);
         err = std::max(err, std::abs(solver.force[i].at(j) - ref.force[i].at(j)));
     }
+    solver.cal_force(field<T>(G, 19, rank, ranks));
+    for (int i = 0; i < 3; ++i) for (int j : {0,1})
+        err = std::max(err, std::abs(solver.force[i].at(j) - ref.force[i].at(j)));
     ref.post_2D.saves["Ds_"] = original;
     ref.cal_force();
     solver.cal_force();
@@ -436,7 +439,7 @@ void check_exchange_rounds(int rank, int ranks) {
     }
     auto plan = [&](std::size_t words) {
         return plan_cpu_exchange(rank, ranks, {1,1,1}, basis, fitting, c, c, resident, resident,
-                                 {&x, &x, &x, true, true}, resident, {}, words, {});
+                                 {&x, &x, &x, true, true}, resident, {}, nullptr, words, {});
     };
     const auto routes = plan(53);
     if (routes.stage_words != 3 || routes.density.size() != 9 || routes.result.size() != 9 ||
@@ -480,7 +483,7 @@ void check_node_exchange(int rank, int ranks) {
         }
     }
     const auto plan = plan_cpu_exchange(rank, ranks, {1,1,1}, basis, fitting, home, home, home, home,
-                                        {&x, &x, &x, true, true}, home, {}, 35, nodes);
+                                        {&x, &x, &x, true, true}, home, {}, nullptr, 35, nodes);
     auto check_route = [&](const auto& route) {
         std::array<int,2> words{};
         for (const auto& round : route)
@@ -617,6 +620,20 @@ void check_local_exchange(int rank, int ranks) {
         throw std::runtime_error("Signed derivatives bypassed local exchange");
     for (int i = 0; i < 3; ++i)
         for (int end : {0, 1}) compare_local(solver.dHs[i][end], reference.dHs[i][end]);
+    auto outer = d;
+    outer.erase(7);
+    for (auto& [a,row] : outer) for (auto& [b,t] : row) t.ptr()[0] -= .375;
+    reference.cal_force(outer);
+    density_words = partial_words = 0;
+    solver.cal_force(outer);
+    if (partial_words) throw std::runtime_error("Force-only trace sent partial dH");
+    for (int i = 0; i < 3; ++i) {
+        for (int end : {0, 1})
+            if (!solver.dHs[i][end].empty()) throw std::runtime_error("Stale saved derivative");
+        for (const auto& [a, value] : reference.force[i])
+            if (!(std::abs(solver.force[i].at(a) - value) < 1.e-10))
+                throw std::runtime_error("Incorrect local force contraction");
+    }
     scratch.set("0");
     setup(solver, "1");
     auto expected = reference.apply(d);

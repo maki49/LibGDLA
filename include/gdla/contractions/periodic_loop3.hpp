@@ -1093,7 +1093,8 @@ private:
 
     void execute(const Pattern* labels, std::size_t nlabels_sz, const RoleNames& names,
                  double fac_add, Operation operation, bool download, Native* out_host,
-                 const Input* partner = nullptr, Native* other_out = nullptr) {
+                 const Input* partner = nullptr, Native* other_out = nullptr,
+                 periodic_detail::CpuForceTrace<T>* trace = nullptr) {
         using namespace periodic_detail;
         if (!comm_) throw std::logic_error("Periodic Loop3 needs set_parallel");
 
@@ -1707,7 +1708,7 @@ private:
         const bool derivative = operation == Operation::Derivative;
         const bool local = cpu_local_ && (cwcg || derivative) && !partner && !sectors.active();
         execute_cpu(patterns, interms, out_owner, out_shape, fac_add, accumulate_into_result,
-                    out_host, verdict, partner, other_out, sectors.active(), single_mirror, local, derivative);
+                    out_host, verdict, partner, other_out, sectors.active(), single_mirror, local, derivative, trace);
         last_out_row_ = out_row;
         last_out_col_ = out_col;
     }
@@ -1813,7 +1814,7 @@ private:
                      double fac_add, bool accumulate_into_result,
                      Native* out_host, periodic_detail::Verdict& verdict,
                      const Input* partner, Native* other_out, bool restricted, bool single_mirror,
-                     bool local_exx, bool derivative) {
+                     bool local_exx, bool derivative, periodic_detail::CpuForceTrace<T>* trace) {
         using namespace periodic_detail;
         // A single density (exchange) and irreducible spinor outputs both leave
         // panels with fewer outputs than workers. They share the local widths,
@@ -1889,7 +1890,8 @@ private:
                 verdict.run([&] {
                     next = plan_cpu_exchange(rank_, ranks_, period_, left_[1], left_[0],
                         gw.a->store.owner, gw.b->store.owner, gw.w->store.owner, gw.g->store.owner, active,
-                        result_store.owner, skipped, gw_cache_words_, cpu_nodes_);
+                        result_store.owner, skipped, trace ? &trace->outer.owner : nullptr,
+                        gw_cache_words_, cpu_nodes_);
                 });
                 verdict.agree();
                 saved = std::move(next);
@@ -2220,6 +2222,20 @@ private:
         }
         if (exchange) {
             copies.clear();
+            if (trace) {
+                const auto& outer = trace->outer;
+                exchange_tiles(comm_->value, verdict, exchange->result, out_shape, outer.local, copies, false);
+                verdict.run([&] {
+                    for (const auto& [k, tile] : result_store.local) {
+                        const auto owner = outer.owner.find(k);
+                        if (owner == outer.owner.end()) continue;
+                        const auto& source = owner->second == rank_ ? outer.local : copies;
+                        trace->partial[k[trace->end]] += fac_add * trace_block(source.at(k), tile);
+                    }
+                });
+                verdict.agree();
+                return;
+            }
             // Sum complete local contributions before reconstructing a mirror.
             // No partial or trial-density values survive the invocation.
             exchange_tiles(comm_->value, verdict, exchange->result, out_shape,
@@ -2247,6 +2263,7 @@ private:
             }
             restored_sigma_=skipped.size();
         }
+        if (trace) trace->materialized = true;
         write_output_host(result_store, fac_add, accumulate_into_result, out_host, verdict);
         if (partner) {
             // Both Native objects are private to the caller until every rank succeeds.
