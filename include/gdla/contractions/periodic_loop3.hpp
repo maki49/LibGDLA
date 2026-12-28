@@ -973,7 +973,7 @@ private:
     // A CWCG call replaces its output with all four attachments of the same
     // C, W and G. EXX derivatives and density increments use general Loop3,
     // even when their input directories happen to match a cached CWCG plan.
-    enum class Operation { Replace, Accumulate, CWCG };
+    enum class Operation { Replace, Accumulate, Derivative, CWCG };
 
     // Single-density Hermitian mirroring works for both unrestricted and active
     // output sectors (and both real and complex tensors when C is real). Only
@@ -1134,7 +1134,7 @@ private:
         // Agree collectively on accumulation mode so ranks with zero local prior
         // blocks participate identically in ownership pinning and host commit.
         bool accumulate_into_result = false;
-        if (operation == Operation::Accumulate && out_host) {
+        if ((operation == Operation::Accumulate || operation == Operation::Derivative) && out_host) {
             int has_existing = 0;
             for (const auto& [a, row] : *out_host) {
                 for (const auto& [br, tile] : row) {
@@ -1704,9 +1704,10 @@ private:
                     p.right_id = left;
             }
         }
-        const bool local = cpu_local_ && cwcg && !partner && !sectors.active();
+        const bool derivative = operation == Operation::Derivative;
+        const bool local = cpu_local_ && (cwcg || derivative) && !partner && !sectors.active();
         execute_cpu(patterns, interms, out_owner, out_shape, fac_add, accumulate_into_result,
-                    out_host, verdict, partner, other_out, sectors.active(), single_mirror, local);
+                    out_host, verdict, partner, other_out, sectors.active(), single_mirror, local, derivative);
         last_out_row_ = out_row;
         last_out_col_ = out_col;
     }
@@ -1812,7 +1813,7 @@ private:
                      double fac_add, bool accumulate_into_result,
                      Native* out_host, periodic_detail::Verdict& verdict,
                      const Input* partner, Native* other_out, bool restricted, bool single_mirror,
-                     bool local_exx) {
+                     bool local_exx, bool derivative) {
         using namespace periodic_detail;
         // A single density (exchange) and irreducible spinor outputs both leave
         // panels with fewer outputs than workers. They share the local widths,
@@ -1867,24 +1868,27 @@ private:
         // The full host plan already keys on C, V and D support and ownership.
         // A new density with identical keys can still change mirror eligibility.
         CpuExchangePlan* exchange = nullptr;
+        // Derivative supports and signed subsets change between calls.
+        // Leave the reusable forward plan intact across a force evaluation.
+        std::optional<CpuExchangePlan> transient;
         Local copies;
         if (local_exx) {
-            // A sparse right product may have a different directory even
-            // after the density passes the Hermitian check.
-            int right = -1;
-            int pair = -1;
+            CpuClosures active;
             for (const auto& p : patterns) {
-                if (p.right_id >= 0) right = p.right_id;
-                if (p.pair_id >= 0) pair = p.pair_id;
+                if (p.right_id >= 0) active.right = &interms.at(p.right_id).dir;
+                if (p.pair_id >= 0) active.pair = &interms.at(p.pair_id).dir;
+                if (p.left_id >= 0) {
+                    active.left = &interms.at(p.left_id).dir;
+                    if (p.cp.topology == Topology::Close21) active.close21 = true;
+                    if (p.cp.topology == Topology::Close22) active.close22 = true;
+                }
             }
-            const int left = gw.left_id;
-            auto& saved = gw_host_plan_->exchange[single_mirror];
-            if (!saved || saved->shared_left != (left == right)) {
+            auto& saved = derivative ? transient : gw_host_plan_->exchange[single_mirror];
+            if (!saved || saved->shared_left != (active.left && active.left == active.right)) {
                 CpuExchangePlan next;
                 verdict.run([&] {
                     next = plan_cpu_exchange(rank_, ranks_, period_, left_[1], left_[0],
-                        gw.a->store.owner, gw.w->store.owner, gw.g->store.owner,
-                        interms.at(left).dir, interms.at(right).dir, interms.at(pair).dir,
+                        gw.a->store.owner, gw.b->store.owner, gw.w->store.owner, gw.g->store.owner, active,
                         result_store.owner, skipped, gw_cache_words_, cpu_nodes_);
                 });
                 verdict.agree();
@@ -1964,7 +1968,7 @@ private:
                     op_shapes[varying].copies = &copies;
                 }
             }
-            auto* schedule = exchange && cpu_halo_budget_
+            auto* schedule = exchange && !derivative && cpu_halo_budget_
                 ? &exchange->stages[static_cast<std::size_t>(stg)] : nullptr;
             if (schedule && replay_local_stage(*schedule, stg, nop, ops, op_shapes, target,
                                                target_shape, patterns.front().b->direct, verdict)) return;

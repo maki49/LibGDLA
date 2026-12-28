@@ -435,8 +435,8 @@ void check_exchange_rounds(int rank, int ranks) {
         }
     }
     auto plan = [&](std::size_t words) {
-        return plan_cpu_exchange(rank, ranks, {1,1,1}, basis, fitting, c, resident, resident,
-                                 x, x, x, resident, {}, words, {});
+        return plan_cpu_exchange(rank, ranks, {1,1,1}, basis, fitting, c, c, resident, resident,
+                                 {&x, &x, &x, true, true}, resident, {}, words, {});
     };
     const auto routes = plan(53);
     if (routes.stage_words != 3 || routes.density.size() != 9 || routes.result.size() != 9 ||
@@ -479,8 +479,8 @@ void check_node_exchange(int rank, int ranks) {
             x[key(i,j,{})] = 1 + 2*((i+j)%2);
         }
     }
-    const auto plan = plan_cpu_exchange(rank, ranks, {1,1,1}, basis, fitting, home, home, home,
-                                        x, x, x, home, {}, 35, nodes);
+    const auto plan = plan_cpu_exchange(rank, ranks, {1,1,1}, basis, fitting, home, home, home, home,
+                                        {&x, &x, &x, true, true}, home, {}, 35, nodes);
     auto check_route = [&](const auto& route) {
         std::array<int,2> words{};
         for (const auto& round : route)
@@ -599,6 +599,24 @@ void check_local_exchange(int rank, int ranks) {
             throw std::runtime_error("Incorrect selective CPU exchange");
         if (!rank) std::cout << "Local EXX D/K words " << words[1] << '/' << words[2] << std::endl;
     }
+    // Differentiate one side at a time. Removing a coefficient row
+    // makes the two CG supports distinct even with a dense potential.
+    auto dc = c;
+    dc.erase(4);
+    for (auto* s : {&reference, &solver}) {
+        s->set_Ds(d);
+        s->set_dCs({dc, c, dc});
+        s->set_dVs({v, v, v});
+    }
+    reference.cal_force(true);
+    density_words = partial_words = 0;
+    solver.cal_force(true);
+    std::array<int, 2> force_words{density_words, partial_words};
+    MPI_Allreduce(MPI_IN_PLACE, force_words.data(), 2, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+    if (!force_words[0] || !force_words[1])
+        throw std::runtime_error("Signed derivatives bypassed local exchange");
+    for (int i = 0; i < 3; ++i)
+        for (int end : {0, 1}) compare_local(solver.dHs[i][end], reference.dHs[i][end]);
     scratch.set("0");
     setup(solver, "1");
     auto expected = reference.apply(d);

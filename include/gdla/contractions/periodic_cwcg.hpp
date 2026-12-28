@@ -320,7 +320,8 @@ protected:
              std::string_view a, std::string_view b, std::string_view w, std::string_view g = {}) {
         auto names = roles_for(a, w, g);
         names[PeriodicLoop3<T>::link_index(Link::b)] = b;
-        engine_.execute(terms.begin(), terms.size(), names, factor, Operation::Accumulate, true, &out);
+        const auto op = a.empty() && b.empty() && w.empty() ? Operation::Accumulate : Operation::Derivative;
+        engine_.execute(terms.begin(), terms.size(), names, factor, op, true, &out);
     }
 
     // Both C roles share one arena. Drop only the remote copies of the

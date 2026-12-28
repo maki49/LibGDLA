@@ -109,12 +109,12 @@ void CpuLocalStage::expand(int nop, std::vector<Term>& terms) const {
 }
 
 CpuExchangePlan plan_cpu_exchange(int rank, int ranks, Cell period, const Basis& ao, const Basis& aux,
-                                  const Directory& c, const Directory& v, const Directory& d,
-                                  const Directory& left, const Directory& right, const Directory& pair,
+                                  const Directory& a, const Directory& b, const Directory& v,
+                                  const Directory& d, const CpuClosures& active,
                                   const Directory& out, const std::set<Key>& skipped,
                                   std::size_t workspace, const std::vector<int>& nodes) {
     CpuExchangePlan plan;
-    plan.shared_left = &left == &right;
+    plan.shared_left = active.left && active.left == active.right;
     const Directory empty;
     BlockLinks readers(period, ao, d), contributors(period, ao, out);
     for (const auto& k : skipped) contributors.at(k).owner = -1;
@@ -126,13 +126,17 @@ CpuExchangePlan plan_cpu_exchange(int rank, int ranks, Cell period, const Basis&
         const bool paired = build == Stage::Pair11;
         const int density = operands(build).varying;
         BlockLinks intermediate(period, ao, x);
+        const auto& c = build == Stage::RightCG ? b : a;
         visit_intermediate(build, c, paired ? v : d, paired ? d : empty, period, [&](const Term& t) {
             // The host plan prunes intermediates with no surviving closure.
             const int consumer = intermediate.owner(t.out);
             if (consumer >= 0) readers.at(t.input[density]).add(consumer);
         });
         for (auto stage : stages) {
-            visit_loop3(stage, c, c, v, d, x, empty, period, [&](const Term& t) {
+            if (stage == Stage::Close22 && !active.close22) continue;
+            if (stage == Stage::Close21 && !active.close21) continue;
+            if (stage == Stage::Close12 && build == Stage::LeftCG && !plan.shared_left) continue;
+            visit_loop3(stage, a, b, v, d, x, empty, period, [&](const Term& t) {
                 auto& output = contributors.at(t.out);
                 if (output.owner < 0) return;
                 auto& input = intermediate.at(t.input[0]);
@@ -146,12 +150,9 @@ CpuExchangePlan plan_cpu_exchange(int rank, int ranks, Cell period, const Basis&
             avoided += double(n) * ao.at(k[0]) * ao.at(k[1]) * aux.at(center);
         }
     };
-    if (plan.shared_left) product(Stage::LeftCG, left, {Stage::Close22, Stage::Close21, Stage::Close12});
-    else {
-        product(Stage::LeftCG, left, {Stage::Close22, Stage::Close21});
-        product(Stage::RightCG, right, {Stage::Close12});
-    }
-    product(Stage::Pair11, pair, {Stage::Close11});
+    if (active.left) product(Stage::LeftCG, *active.left, {Stage::Close22, Stage::Close21, Stage::Close12});
+    if (active.right && !plan.shared_left) product(Stage::RightCG, *active.right, {Stage::Close12});
+    if (active.pair) product(Stage::Pair11, *active.pair, {Stage::Close11});
 
     // Fan out D from the first recipient on a remote node. Reduce K
     // in the opposite direction. Relays already need the block, so this
