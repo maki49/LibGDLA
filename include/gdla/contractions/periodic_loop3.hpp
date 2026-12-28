@@ -1971,7 +1971,7 @@ private:
                 }
             }
             auto* schedule = exchange && !derivative && cpu_halo_budget_
-                ? &exchange->stages[static_cast<std::size_t>(stg)] : nullptr;
+                ? &exchange->plan(stg) : nullptr;
             if (schedule && replay_local_stage(*schedule, stg, nop, ops, op_shapes, target,
                                                target_shape, verdict)) return;
             int resident = 0;
@@ -2081,13 +2081,8 @@ private:
                         const auto w = op_shapes[1](t.input[1]);
                         return wx_shape_words(stg == Stage::Close12, x, w);
                     });
-                    if (stg == Stage::Close12 && !exchange->shared_left)
-                        schedule->link(exchange->stages[static_cast<std::size_t>(Stage::RightCG)],
-                                       bytes / gw_stages.size());
-                    if (stg == Stage::Close11)
-                        schedule->group_rows(exchange->stages[static_cast<std::size_t>(Stage::Pair11)],
-                                             op_shapes[0], bytes / gw_stages.size(),
-                                             std::min(stage_words, wx_capacity<T>(1)));
+                    exchange->connect(stg, op_shapes[0], bytes / gw_stages.size(),
+                                      std::min(stage_words, wx_capacity<T>(1)));
                 }
                 if (whole && ranks_ > 1 && stg == Stage::Close22 && (cpu_exx_ || (cpu_transpose_ && partner))) {
                     closure_ops = ops;
@@ -2184,18 +2179,37 @@ private:
             }
         };
 
-        // Require both plans and every external input before writing K.
-        // Even a rank with no products participates in this decision.
+        // Bind every input in the group before any rank writes K.
+        // Missing tiles or a failed join revert the entire group to
+        // independent stages, including on ranks with no local work.
         auto stream_group = [&](const ActivePattern& p, int id) {
             const auto& spec = interms[id];
             const Stage stg = closure_stage(p.cp.topology);
-            CpuReplay<T> build(exchange->stages[static_cast<std::size_t>(spec.stage)], spec.stage);
-            CpuReplay<T> close(exchange->stages[static_cast<std::size_t>(stg)], stg);
+            CpuReplay<T> build(exchange->plan(spec.stage), spec.stage);
+            CpuReplay<T> close(exchange->plan(stg), stg);
+            std::vector<CpuReplay<T>> followers;
             const bool pair = stg == Stage::Close11;
+            const bool right = stg == Stage::Close12;
+            auto bind_wx = [&](CpuReplay<T>& consumer) {
+                const bool reverse = consumer.stage == Stage::Close12;
+                const auto* c = reverse ? p.a : p.b;
+                const int axis = reverse ? p.cp.axis_a : p.cp.axis_b;
+                return bind_input(consumer, 1, p.w->store, p.w->operand()) &&
+                       bind_input(consumer, 2, get_3d_store(c, axis), c->operand(axis));
+            };
             int covered = 0;
             verdict.run([&] {
                 if (!build.plan.ready || !close.plan.ready) return;
-                if (pair ? !close.plan.rows.ready : close.plan.sources.size() != close.plan.keys[0].size()) return;
+                if (right ? close.plan.sources.size() != close.plan.keys[0].size() : !close.plan.rows.ready) return;
+                if (stg == Stage::Close22) {
+                    followers.emplace_back(exchange->plan(Stage::Close21), Stage::Close21);
+                    if (exchange->shared_left)
+                        followers.emplace_back(exchange->plan(Stage::Close12), Stage::Close12);
+                    for (auto& next : followers) {
+                        if (!next.plan.ready || next.plan.slice_ends.size() != close.plan.rows.batches.size() ||
+                            !bind_wx(next)) return;
+                    }
+                }
                 if (!bind_input(build, 0, get_3d_store(spec.c_in, spec.axis_c), spec.c_in->operand(spec.axis_c))) return;
                 const auto* g = pair ? spec.g_in : spec.m_in;
                 auto density = g->operand();
@@ -2204,27 +2218,32 @@ private:
                 if (pair) {
                     covered = bind_input(build, 1, spec.m_in->store, spec.m_in->operand()) &&
                               bind_input(close, 1, get_3d_store(p.b, p.cp.axis_b), p.b->operand(p.cp.axis_b));
-                } else {
-                    covered = bind_input(close, 1, p.w->store, p.w->operand()) &&
-                              bind_input(close, 2, get_3d_store(p.a, p.cp.axis_a), p.a->operand(p.cp.axis_a));
-                }
+                } else covered = bind_wx(close);
             });
             verdict.agree();
             MPI_Allreduce(MPI_IN_PLACE, &covered, 1, MPI_INT, MPI_MIN, comm_->value);
             if (!covered) return false;
             verdict.run([&] {
                 build.pack_coefficients();
-                const auto outputs = bind_outputs(close.plan, result_store, out_shape);
-                if (pair) close.run_rows(outputs, build, spec.shape_fn);
-                else close.run(outputs, &build, &spec.shape_fn);
+                close.outputs = bind_outputs(close.plan, result_store, out_shape);
+                for (auto& next : followers) next.outputs = bind_outputs(next.plan, result_store, out_shape);
+                if (right) close.run_panels(close.plan.panels, 0, close.plan.panels.size(), &build, &spec.shape_fn);
+                else close.run_rows(build, spec.shape_fn, followers);
                 ++plan_stats_.streamed_groups;
             });
             verdict.agree();
             return true;
         };
 
-        for (const auto& p : patterns) {
+        // The canonical CWCG order is Close22, Close21, Close12, Close11.
+        // A real symmetric density can share the first producer with Close12.
+        for (std::size_t index = 0; index < patterns.size(); ++index) {
+            const auto& p = patterns[index];
             if (exchange && !derivative && cpu_halo_budget_) {
+                if (p.cp.topology == Topology::Close22 && stream_group(p, p.left_id)) {
+                    index += exchange->shared_left ? 2 : 1;
+                    continue;
+                }
                 if (!exchange->shared_left && p.right_id >= 0 && stream_group(p, p.right_id)) continue;
                 if (p.pair_id >= 0 && stream_group(p, p.pair_id)) continue;
             }
@@ -2528,7 +2547,8 @@ private:
         if (!covered) return false;
         verdict.run([&] {
             replay.pack_coefficients();
-            replay.run(bind_outputs(schedule, target, out_shape), nullptr, nullptr);
+            replay.outputs = bind_outputs(schedule, target, out_shape);
+            replay.run_panels(schedule.panels, 0, schedule.panels.size(), nullptr, nullptr);
         });
         verdict.agree();
         return true;

@@ -525,6 +525,78 @@ void check_local_schedule() {
     }
 }
 
+// Deliberately cut WX panels in the middle of a batch of atom rows.
+// One real LeftCG serves both rows and columns of the same K matrix.
+void check_streamed_left() {
+    using Tile = RI::Tensor<double>;
+    using Tiles = std::map<Key, Tile>;
+    Directory blocks;
+    Tiles c, w, d;
+    const auto shape = [](const Key&) { return RI::Shape_Vector{2,2,2}; };
+    const RI::Shape_Vector square{2,2};
+    for (int i = 0; i < 5; ++i) for (int j = 0; j < 5; ++j)
+        for (int r : {-1,0,1}) {
+            const auto k = key(i, j, {r,0,0});
+            blocks[k] = 0;
+            auto fill = [&](Tile& tile, int seed) {
+                for (int m = 0; m < count(tile.shape); ++m)
+                    tile.ptr()[m] = ((i + 3*j + r + seed*m) % 11 - 5) / 13.;
+            };
+            fill(c.try_emplace(k, shape(k)).first->second, 1);
+            fill(w.try_emplace(k, square).first->second, 2);
+            fill(d.try_emplace(k, square).first->second, 3);
+        }
+
+    for (const bool conflict : {false,true}) {
+        CpuExchangePlan exchange;
+        exchange.shared_left = true;
+        for (const auto stage : {Stage::LeftCG, Stage::Close22, Stage::Close21, Stage::Close12}) {
+            std::vector<Term> stream;
+            visit_loop3(stage, blocks, blocks, blocks, blocks, blocks, {}, period, [&](const Term& t) {
+                if (stage == Stage::LeftCG || t.out[0] <= t.out[1] || conflict) stream.push_back(t);
+            });
+            exchange.plan(stage).capture(stage, stream, 1u << 20, true, 7*8,
+                                         [](const Term&) { return 8; });
+            exchange.connect(stage, shape, 1u << 20, 30*8);
+        }
+        const auto& reverse = exchange.plan(Stage::Close12);
+        if (conflict) {
+            if (!reverse.slice_ends.empty()) throw std::runtime_error("Reordered mirror contributions");
+            continue;
+        }
+        const auto& first = exchange.plan(Stage::Close22);
+        if (first.rows.batches.size() != 3 || reverse.slice_ends.size() != 3 ||
+            reverse.slices.size() <= reverse.panels.size() ||
+            exchange.plan(Stage::Close21).slice_ends.size() != 3)
+            throw std::runtime_error("Incomplete shared LeftCG slices");
+
+        Tiles x, ref, actual;
+        CpuReplay<double> build(exchange.plan(Stage::LeftCG), Stage::LeftCG);
+        for (const auto& k : build.plan.keys[0]) build.inputs[0].push_back(&c.at(k));
+        for (const auto& k : build.plan.keys[1]) build.inputs[1].push_back(&d.at(k));
+        for (const auto& k : build.plan.keys[3]) build.outputs.push_back(&x.try_emplace(k, shape(k)).first->second);
+        build.run_panels(build.plan.panels, 0, build.plan.panels.size(), nullptr, nullptr);
+        auto bind = [&](Stage stage, Tiles& target) {
+            CpuReplay<double> op(exchange.plan(stage), stage);
+            for (const auto& k : op.plan.input_keys(stage, 1)) op.inputs[1].push_back(&w.at(k));
+            for (const auto& k : op.plan.keys[2]) op.inputs[2].push_back(&c.at(k));
+            for (const auto& k : op.plan.keys[3]) op.outputs.push_back(&target.try_emplace(k, square).first->second);
+            return op;
+        };
+        for (const auto stage : {Stage::Close22, Stage::Close21, Stage::Close12}) {
+            auto op = bind(stage, ref);
+            for (const auto& k : op.plan.keys[0]) op.inputs[0].push_back(&x.at(k));
+            op.run_panels(op.plan.panels, 0, op.plan.panels.size(), nullptr, nullptr);
+        }
+        auto close = bind(Stage::Close22, actual);
+        std::vector<CpuReplay<double>> rest{bind(Stage::Close21, actual), bind(Stage::Close12, actual)};
+        close.run_rows(build, shape, rest);
+        for (const auto& [k,t] : ref)
+            if (!std::equal(t.ptr(), t.ptr()+4, actual.at(k).ptr()))
+                throw std::runtime_error("Streamed LeftCG changed the sum");
+    }
+}
+
 // Two active ranks, other ranks idle. The non-owner holds 25 remote
 // D scalars and 25 partial sums. Only three words remain for packing.
 void check_exchange_rounds(int rank, int ranks) {
@@ -701,8 +773,8 @@ void check_local_exchange(int rank, int ranks) {
         auto actual = solver.apply(d);
         compare_local(actual, expected);
         if ((step == 1 || step == 3 || step == 5 || step == 7) &&
-            solver.last_plan().streamed_groups != 2)
-            throw std::runtime_error("Warm EXX did not stream RightCG and Pair11");
+            solver.last_plan().streamed_groups != 3)
+            throw std::runtime_error("Warm EXX did not stream all three producers");
         if ((step == 0 || step == 6) && solver.last_plan().streamed_groups)
             throw std::runtime_error("Streamed a stale EXX plan");
         if ((step == 3 || step == 5 || step == 7) && panel_sends)
@@ -981,6 +1053,7 @@ int main(int argc, char** argv) {
             check_cpu_halo_coverage();
             check_exx_panels();
             check_local_schedule();
+            check_streamed_left();
             check_exchange_rounds(rank, ranks);
             check_node_exchange(rank, ranks);
             check_local_exchange<double>(rank, ranks);

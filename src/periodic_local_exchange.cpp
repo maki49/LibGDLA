@@ -99,7 +99,8 @@ std::size_t CpuLocalStage::bytes() const {
     std::size_t n = steps.capacity()*sizeof(Step) + tasks.capacity()*sizeof(Task)
                   + panels.capacity()*sizeof(Panel);
     for (const auto& table : keys) n += table.capacity()*sizeof(Key);
-    return n + sources.capacity()*sizeof(Index) + rows.bytes();
+    return n + (sources.capacity() + slice_ends.capacity())*sizeof(Index)
+             + slices.capacity()*sizeof(Panel) + rows.bytes();
 }
 
 bool CpuLocalStage::link(const CpuLocalStage& build, std::size_t limit) {
@@ -171,6 +172,47 @@ void CpuLocalStage::group_rows(const CpuLocalStage& build,
     if (next.bytes() > limit - bytes()) return;
     next.ready = true;
     rows = std::move(next);
+}
+
+void CpuLocalStage::attach_wx(const CpuLocalStage& build, const CpuLocalStage& first,
+                              const CpuLocalStage* preceding, std::size_t limit) {
+    if (!first.rows.ready || !link(build, limit)) return;
+    const auto& batches = first.rows.batches;
+    if (batches.size() > (limit - bytes()) / sizeof(Index)) return;
+
+    // Close21 is ordered by row, Close12 by column. With a shared real
+    // LeftCG, do not apply a column before a later row that also writes
+    // the same K block. Balanced mirror choices can create cycles.
+    std::unordered_set<Key, KeyHash> prior;
+    if (preceding && batches.size() > 1) {
+        prior.insert(first.keys[3].begin(), first.keys[3].end());
+        prior.insert(preceding->keys[3].begin(), preceding->keys[3].end());
+    }
+
+    std::vector<Panel> cuts;
+    std::vector<Index> ends;
+    ends.reserve(batches.size());
+    std::size_t panel = 0;
+    Index wx = 0, task = 0;
+    for (const auto& row : batches) {
+        while (wx < keys[0].size() && keys[0][wx][0] <= row.last_atom) {
+            const auto& p = panels[panel];
+            while (wx < p.wx_end && keys[0][wx][0] <= row.last_atom) ++wx;
+            while (task < p.task_end) {
+                const auto& k = keys[3][tasks[task].output];
+                if (k[preceding ? 1 : 0] > row.last_atom) break;
+                if (k[0] > row.last_atom && prior.count(k)) return;
+                ++task;
+            }
+            cuts.push_back({task, wx, p.pack});
+            if (wx == p.wx_end) ++panel;
+        }
+        ends.push_back(static_cast<Index>(cuts.size()));
+    }
+    if (wx != keys[0].size() || task != tasks.size() ||
+        cuts.capacity()*sizeof(Panel) + ends.capacity()*sizeof(Index) > limit - bytes()) return;
+    slices = std::move(cuts);
+    slice_ends = std::move(ends);
 }
 
 void CpuLocalStage::capture(Stage stage, const std::vector<Term>& terms, std::size_t limit,
@@ -267,6 +309,20 @@ void CpuLocalStage::capture(Stage stage, const std::vector<Term>& terms, std::si
     if (next.bytes() > limit) return;
     next.attempted = next.ready = true;
     *this = std::move(next);
+}
+
+// Called once at capture in attachment order, after any producers.
+void CpuExchangePlan::connect(Stage s, const std::function<RI::Shape_Vector(const Key&)>& shape,
+                              std::size_t limit, std::size_t words) {
+    auto& close = plan(s);
+    if (s == Stage::Close22) close.group_rows(plan(Stage::LeftCG), shape, limit, words);
+    if (s == Stage::Close11) close.group_rows(plan(Stage::Pair11), shape, limit, words);
+    if (s == Stage::Close21) close.attach_wx(plan(Stage::LeftCG), plan(Stage::Close22), nullptr, limit);
+    if (s == Stage::Close12) {
+        if (shared_left)
+            close.attach_wx(plan(Stage::LeftCG), plan(Stage::Close22), &plan(Stage::Close21), limit);
+        else close.link(plan(Stage::RightCG), limit);
+    }
 }
 
 CpuExchangePlan plan_cpu_exchange(int rank, int ranks, Cell period, const Basis& ao, const Basis& aux,

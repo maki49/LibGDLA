@@ -49,6 +49,13 @@ struct CpuLocalStage {
 
     bool link(const CpuLocalStage& build, std::size_t limit);
 
+    // Extra consumers of LeftCG use the same live rows as Close22.
+    // Each cut is a complete W run, even at a row batch boundary.
+    std::vector<Panel> slices;
+    std::vector<Index> slice_ends;
+    void attach_wx(const CpuLocalStage& build, const CpuLocalStage& first,
+                   const CpuLocalStage* preceding, std::size_t limit);
+
     const std::vector<Key>& input_keys(Stage stage, int slot) const {
         if (stage == Stage::Pair11 && slot == 2) return keys[1];
         if (stage == Stage::Close22 && slot == 1) return keys[3];
@@ -69,6 +76,7 @@ struct CpuReplay {
     Stage stage;
     std::array<std::vector<const Tile*>, 3> inputs;
     std::vector<std::vector<double>> real;
+    std::vector<Tile*> outputs;
 
     CpuReplay(const CpuLocalStage& p, Stage s) : plan(p), stage(s) {}
 
@@ -104,15 +112,21 @@ struct CpuReplay {
         }
     }
 
-    void run_rows(const std::vector<Tile*>& outputs, const CpuReplay& build,
-                  const std::function<RI::Shape_Vector(const Key&)>& shape) {
+    using Shape = std::function<RI::Shape_Vector(const Key&)>;
+    void run_rows(const CpuReplay& build, const Shape& shape, std::vector<CpuReplay>& followers) {
         const auto& rows = plan.rows;
         std::vector<Tile> live(rows.width);
-        inputs[0].reserve(plan.sources.size());
-        for (auto source : plan.sources) inputs[0].push_back(&live[rows.slots[source]]);
+        auto bind = [&](CpuReplay& consumer) {
+            auto& x = consumer.inputs[0];
+            x.reserve(consumer.plan.sources.size());
+            for (auto source : consumer.plan.sources) x.push_back(&live[rows.slots[source]]);
+        };
+        bind(*this);
+        for (auto& consumer : followers) bind(consumer);
         std::size_t first_build = 0;
         std::size_t first_close = 0;
-        for (const auto& batch : rows.batches) {
+        for (std::size_t i = 0; i < rows.batches.size(); ++i) {
+            const auto& batch = rows.batches[i];
             auto prepare = [&](std::size_t offset, ProductScratch<T>& scratch) {
                 const auto ti = rows.build[first_build + offset];
                 live[offset] = Tile(shape(build.plan.keys[3][build.plan.tasks[ti].output]));
@@ -123,6 +137,11 @@ struct CpuReplay {
                 const auto ti = rows.close[first_close + offset];
                 sum(ti, *outputs[plan.tasks[ti].output], scratch, {}, 0);
             });
+            for (const auto& consumer : followers) {
+                const auto& p = consumer.plan;
+                const auto begin = i ? p.slice_ends[i-1] : 0;
+                consumer.run_panels(p.slices, begin, p.slice_ends[i], nullptr, nullptr);
+            }
             // Drop the numerical storage while keeping all binding addresses stable.
             for (std::size_t i = 0; i < batch.build_end - first_build; ++i) live[i].data.reset();
             first_build = batch.build_end;
@@ -133,11 +152,12 @@ struct CpuReplay {
     // Each RightCG result Y belongs to exactly one reversed W run.
     // Form Y and pack W*Y on the same worker, retaining only the packed
     // panel until all its output tasks finish. Other stages read X normally.
-    using Shape = std::function<RI::Shape_Vector(const Key&)>;
-    void run(const std::vector<Tile*>& outputs, const CpuReplay* right, const Shape* shape) const {
-        std::size_t first_task = 0;
-        std::size_t first_wx = 0;
-        for (const auto& batch : plan.panels) {
+    void run_panels(const std::vector<CpuLocalStage::Panel>& panels, std::size_t begin, std::size_t end,
+                    const CpuReplay* right, const Shape* shape) const {
+        std::size_t first_task = begin ? panels[begin-1].task_end : 0;
+        std::size_t first_wx = begin ? panels[begin-1].wx_end : 0;
+        for (auto p = begin; p < end; ++p) {
+            const auto& batch = panels[p];
             std::vector<std::vector<T>> packed;
             if (batch.pack || right) packed.resize(batch.wx_end - first_wx);
             auto prepare = [&](std::size_t offset, ProductScratch<T>& scratch) {
@@ -209,6 +229,10 @@ struct CpuExchangePlan {
     std::array<CpuLocalStage, gw_stages.size()> stages;
     std::size_t stage_words = 0;
     bool shared_left = false;
+
+    CpuLocalStage& plan(Stage s) { return stages[static_cast<std::size_t>(s)]; }
+    void connect(Stage s, const std::function<RI::Shape_Vector(const Key&)>& shape,
+                 std::size_t limit, std::size_t words);
 };
 
 CpuExchangePlan plan_cpu_exchange(int rank, int ranks, Cell period, const Basis& ao, const Basis& aux,
