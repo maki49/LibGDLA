@@ -77,6 +77,20 @@ template<class T> struct ProductScratch {
     std::optional<Key> last_w;
 };
 
+template<class T>
+bool pack_real_tile(const RI::Tensor<T>& tile, std::vector<double>& values, std::size_t& words) {
+    const auto size = tile.shape[0]*tile.shape[1]*tile.shape[2];
+    if (size > words) return false;
+    words -= size;
+    values.reserve(size);
+    for (std::size_t j = 0; j < size; ++j) {
+        const auto z = tile.ptr()[j];
+        if (std::imag(z) != 0 || !std::isfinite(std::real(z))) return false;
+        values.push_back(std::real(z));
+    }
+    return true;
+}
+
 // Pack only coefficients actually read by this exchange. The source may
 // include imported tiles and may change between calls with the same plan.
 using RealCoefficients = std::map<Key,std::vector<double>>;
@@ -89,17 +103,7 @@ RealCoefficients pack_real_coefficients(const std::vector<Term>& stream,
         const auto& key=stream[i].input[0];
         auto [it,fresh]=packed.try_emplace(key);
         if (!fresh) continue;
-        const auto& a=get(0,key);
-        const auto size=a.shape[0]*a.shape[1]*a.shape[2];
-        if (size>words) return {};
-        words-=size;
-        auto& values=it->second;
-        values.reserve(size);
-        for (std::size_t j=0; j<size; ++j) {
-            const auto z=a.ptr()[j];
-            if (std::imag(z)!=0 || !std::isfinite(std::real(z))) return {};
-            values.push_back(std::real(z));
-        }
+        if (!pack_real_tile(get(0,key), it->second, words)) return {};
     }
     return packed;
 }

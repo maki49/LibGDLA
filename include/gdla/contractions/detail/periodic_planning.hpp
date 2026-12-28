@@ -18,6 +18,7 @@ struct PeriodicPlanStats {
     bool reused=false;
     std::size_t outputs=0; // global, before mirror reconstruction
     double seconds=0;      // ownership and dependency planning, including lookup
+    std::size_t streamed_groups=0; // CPU EXX intermediates consumed in bounded batches
 };
 
 inline Key reversed_key(const Key& k,Cell period) {

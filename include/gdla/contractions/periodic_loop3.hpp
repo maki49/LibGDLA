@@ -1869,6 +1869,7 @@ private:
         // The full host plan already keys on C, V and D support and ownership.
         // A new density with identical keys can still change mirror eligibility.
         CpuExchangePlan* exchange = nullptr;
+        bool replay_exchange = false;
         // Derivative supports and signed subsets change between calls.
         // Leave the reusable forward plan intact across a force evaluation.
         std::optional<CpuExchangePlan> transient;
@@ -1895,6 +1896,8 @@ private:
                 });
                 verdict.agree();
                 saved = std::move(next);
+            } else {
+                replay_exchange = saved->stage_words && cpu_halo_budget_;
             }
             if (saved->stage_words) {
                 exchange = &*saved;
@@ -1971,9 +1974,9 @@ private:
                 }
             }
             auto* schedule = exchange && !derivative && cpu_halo_budget_
-                ? &exchange->stages[static_cast<std::size_t>(stg)] : nullptr;
-            if (schedule && replay_local_stage(*schedule, stg, nop, ops, op_shapes, target,
-                                               target_shape, patterns.front().b->direct, verdict)) return;
+                ? &exchange->plan(stg) : nullptr;
+            if (replay_exchange && replay_local_stage(*schedule, stg, nop, ops, op_shapes, target,
+                                               target_shape, verdict)) return;
             int resident = 0;
             std::size_t batches = 0;
             std::vector<int> chunks;
@@ -2075,7 +2078,14 @@ private:
                 // one workspace or 1/4 of the C/V limit, whichever is less.
                 if (schedule && !schedule->attempted) {
                     const auto bytes = std::min(gw_cache_words_, cpu_halo_words_/4) * sizeof(T);
-                    schedule->capture(nop, streams[rank_], bytes / gw_stages.size());
+                    schedule->capture(stg, streams[rank_], bytes / gw_stages.size(),
+                                      combine_exx_panels(), wx_capacity<T>(1), [&](const Term& t) {
+                        const auto x = op_shapes[0](t.input[0]);
+                        const auto w = op_shapes[1](t.input[1]);
+                        return wx_shape_words(stg == Stage::Close12, x, w);
+                    });
+                    exchange->connect(stg, op_shapes[0], bytes / gw_stages.size(),
+                                      std::min(stage_words, wx_capacity<T>(1)));
                 }
                 if (whole && ranks_ > 1 && stg == Stage::Close22 && (cpu_exx_ || (cpu_transpose_ && partner))) {
                     closure_ops = ops;
@@ -2172,7 +2182,74 @@ private:
             }
         };
 
-        for (const auto& p : patterns) {
+        // Bind every input in the group before any rank writes K.
+        // Missing tiles or a failed join revert the entire group to
+        // independent stages, including on ranks with no local work.
+        auto stream_group = [&](const ActivePattern& p, int id) {
+            const auto& spec = interms[id];
+            const Stage stg = closure_stage(p.cp.topology);
+            CpuReplay<T> build(exchange->plan(spec.stage), spec.stage);
+            CpuReplay<T> close(exchange->plan(stg), stg);
+            std::vector<CpuReplay<T>> followers;
+            const bool pair = stg == Stage::Close11;
+            const bool right = stg == Stage::Close12;
+            auto bind_wx = [&](CpuReplay<T>& consumer) {
+                const bool reverse = consumer.stage == Stage::Close12;
+                const auto* c = reverse ? p.a : p.b;
+                const int axis = reverse ? p.cp.axis_a : p.cp.axis_b;
+                return bind_input(consumer, 1, p.w->store, p.w->operand()) &&
+                       bind_input(consumer, 2, get_3d_store(c, axis), c->operand(axis));
+            };
+            int covered = 0;
+            verdict.run([&] {
+                if (!build.plan.ready || !close.plan.ready) return;
+                if (right ? close.plan.sources.size() != close.plan.keys[0].size() : !close.plan.rows.ready) return;
+                if (stg == Stage::Close22) {
+                    followers.emplace_back(exchange->plan(Stage::Close21), Stage::Close21);
+                    if (exchange->shared_left)
+                        followers.emplace_back(exchange->plan(Stage::Close12), Stage::Close12);
+                    for (auto& next : followers) {
+                        if (!next.plan.ready || next.plan.slice_ends.size() != close.plan.rows.batches.size() ||
+                            !bind_wx(next)) return;
+                    }
+                }
+                if (!bind_input(build, 0, get_3d_store(spec.c_in, spec.axis_c), spec.c_in->operand(spec.axis_c))) return;
+                const auto* g = pair ? spec.g_in : spec.m_in;
+                auto density = g->operand();
+                density.copies = &copies;
+                if (!bind_input(build, operands(spec.stage).varying, g->store, density)) return;
+                if (pair) {
+                    covered = bind_input(build, 1, spec.m_in->store, spec.m_in->operand()) &&
+                              bind_input(close, 1, get_3d_store(p.b, p.cp.axis_b), p.b->operand(p.cp.axis_b));
+                } else covered = bind_wx(close);
+            });
+            verdict.agree();
+            MPI_Allreduce(MPI_IN_PLACE, &covered, 1, MPI_INT, MPI_MIN, comm_->value);
+            if (!covered) return false;
+            verdict.run([&] {
+                build.pack_coefficients();
+                close.outputs = bind_outputs(close.plan, result_store, out_shape);
+                for (auto& next : followers) next.outputs = bind_outputs(next.plan, result_store, out_shape);
+                if (right) close.run_panels(close.plan.panels, 0, close.plan.panels.size(), &build, &spec.shape_fn);
+                else close.run_rows(build, spec.shape_fn, followers);
+                ++plan_stats_.streamed_groups;
+            });
+            verdict.agree();
+            return true;
+        };
+
+        // The canonical CWCG order is Close22, Close21, Close12, Close11.
+        // A real symmetric density can share the first producer with Close12.
+        for (std::size_t index = 0; index < patterns.size(); ++index) {
+            const auto& p = patterns[index];
+            if (replay_exchange) {
+                if (p.cp.topology == Topology::Close22 && stream_group(p, p.left_id)) {
+                    index += exchange->shared_left ? 2 : 1;
+                    continue;
+                }
+                if (!exchange->shared_left && p.right_id >= 0 && stream_group(p, p.right_id)) continue;
+                if (p.pair_id >= 0 && stream_group(p, p.pair_id)) continue;
+            }
             ensure_interm(p.left_id);
             ensure_interm(p.right_id);
             ensure_interm(p.pair_id);
@@ -2428,50 +2505,53 @@ private:
         });
     }
 
-    // A warm action only needs its own products. Rebind every distinct
-    // input key, including a freshly screened D. If even one rank needs
-    // a new C/V tile the original collective planner supplies the misses.
+    // Rebind each distinct key to this call's values. A streamed closure
+    // omits slot zero because its producer supplies that operand directly.
+    static bool bind_input(periodic_detail::CpuReplay<T>& replay, int slot,
+                           const Store& op, const OpShape& shape) {
+        const auto& keys = replay.plan.input_keys(replay.stage, slot);
+        auto& tiles = replay.inputs[slot];
+        tiles.reserve(keys.size());
+        for (const auto& k : keys) {
+            const auto it = op.local.find(k);
+            const Tile* tile = it == op.local.end() ? nullptr : &it->second;
+            if (!tile && shape.copies) tile = &shape.copies->at(k);
+            if (!tile && shape.halo) tile = shape.halo->find(k);
+            if (!tile) return false;
+            tiles.push_back(tile);
+        }
+        return true;
+    }
+
+    template<class TargetShape>
+    static std::vector<Tile*> bind_outputs(const periodic_detail::CpuLocalStage& schedule,
+                                           Store& target, const TargetShape& out_shape) {
+        std::vector<Tile*> outputs;
+        outputs.reserve(schedule.keys[3].size());
+        for (const auto& k : schedule.keys[3])
+            outputs.push_back(&target.local.try_emplace(k, out_shape(k)).first->second);
+        return outputs;
+    }
+
+    // If even one rank needs a new C/V tile, the original collective
+    // planner supplies any missing inputs.
     template<class TargetShape>
     bool replay_local_stage(const periodic_detail::CpuLocalStage& schedule, Stage stage, int nop,
                             const std::array<const Store*, 3>& ops, const std::array<OpShape, 3>& shapes,
-                            Store& target, const TargetShape& out_shape, const std::set<Key>& direct,
-                            periodic_detail::Verdict& verdict) {
-        using namespace periodic_detail;
-        std::array<std::unordered_map<Key, const Tile*, KeyHash>,3> inputs;
+                            Store& target, const TargetShape& out_shape, periodic_detail::Verdict& verdict) {
+        periodic_detail::CpuReplay<T> replay(schedule, stage);
         int covered = schedule.ready;
         verdict.run([&] {
-            for (int i = 0; i < nop && covered; ++i) {
-                inputs[i].reserve(schedule.keys[i].size());
-                for (const auto& k : schedule.keys[i]) {
-                    const auto& op = *ops[i];
-                    const auto& shape = shapes[i];
-                    const auto it = op.local.find(k);
-                    const Tile* tile = it == op.local.end() ? nullptr : &it->second;
-                    if (!tile && shape.copies) tile = &shape.copies->at(k);
-                    if (!tile && shape.halo) tile = shape.halo->find(k);
-                    if (!tile) { covered = 0; break; }
-                    inputs[i].emplace(k, tile);
-                }
-            }
+            for (int i = 0; i < nop && covered; ++i)
+                covered = bind_input(replay, i, *ops[i], shapes[i]);
         });
         verdict.agree();
         MPI_Allreduce(MPI_IN_PLACE, &covered, 1, MPI_INT, MPI_MIN, comm_->value);
         if (!covered) return false;
         verdict.run([&] {
-            auto get = [&](int slot, const Key& k, bool = false) -> const Tile& {
-                return *std::as_const(inputs)[slot].at(k);
-            };
-            std::vector<Term> terms;
-            schedule.expand(nop, terms);
-            const auto real_c = std::is_same_v<T,std::complex<double>> && coefficient_stage(stage)
-                ? pack_real_coefficients(terms, 0, terms.size(), get) : RealCoefficients{};
-            const bool combine = combine_exx_panels();
-            for (std::size_t begin = 0; begin < terms.size();) {
-                const auto end = exx_panel_end<T>(stage, terms, begin, terms.size(), combine, get);
-                compute_panel_cpu(stage, nop, terms, begin, end, target, out_shape,
-                                  nullptr, direct, real_c, true, get);
-                begin = end;
-            }
+            replay.pack_coefficients();
+            replay.outputs = bind_outputs(schedule, target, out_shape);
+            replay.run_panels(schedule.panels, 0, schedule.panels.size(), nullptr, nullptr);
         });
         verdict.agree();
         return true;
@@ -2519,51 +2599,34 @@ private:
         const auto panel = shared_wx_panel<T>(stage, tasks, get, other_target ? 2 : 1,
                                              cache_gw_host_ && tasks.size() > 1);
         const auto& wx = panel.blocks;
-        std::exception_ptr pack_error;
-        std::exception_ptr worker_error;
-        #pragma omp parallel if(split || !wx.empty())
-        {
-            if (!wx.empty()) panel.pack(reverse, pack_error);
-            ProductScratch<T> scratch, other_scratch;
-            #pragma omp for schedule(dynamic) nowait
-            for (std::size_t ti = 0; ti < tasks.size(); ++ti) {
-                if (pack_error) continue;
-                try {
-                    auto& [target, second, terms] = tasks[ti];
-                    for (const Term* t : terms) {
-                        const Tile* third = nop == 3 ? &get(2, t->input[2]) : nullptr;
-                        if (!wx.empty()) {
-                            const auto& packed = wx.at(t->input[1]);
-                            close_wx(reverse, packed[0], *third, *target);
-                            if (second) close_wx(reverse, packed[1], *third, *second);
-                        } else if (share_wc(stage,second!=nullptr,direct,t->input[2]) &&
-                                   paired_close22(scratch,get(0,t->input[0]),get(0,t->input[0],true),
-                                                  get(1,t->input[1]),*third,*target,*second)) {
-                            continue;
-                        } else if (!real_c.empty() || (second && operands(stage).reuse == Reuse::CW)) {
-                            // Both signs use the same C. Pair11 also shares C*W.
-                            const int g=operands(stage).varying;
-                            product(scratch,stage,t->input[1],get(0,t->input[0]),get(1,t->input[1]),
-                                    third,*target,second ? &get(g,t->input[g],true) : nullptr,second,
-                                    real_c.empty() ? nullptr : real_c.at(t->input[0]).data());
-                        } else {
-                            product_loop3(scratch, stage, t->input[1], get(0, t->input[0]),
-                                          get(1, t->input[1]), third, *target);
-                            if (second)
-                                product_loop3(other_scratch, stage, t->input[1], get(0, t->input[0], true),
-                                              get(1, t->input[1], true), third, *second);
-                        }
-                    }
-                } catch (...) {
-                    #pragma omp critical(gdla_periodic_loop3_cpu_failure)
-                    {
-                        if (!worker_error) worker_error = std::current_exception();
-                    }
+        run_cpu_tasks(panel, reverse, split, tasks.size(),
+                      [&](std::size_t ti, ProductScratch<T>& scratch, ProductScratch<T>& other_scratch) {
+            auto& [target, second, terms] = tasks[ti];
+            for (const Term* t : terms) {
+                const Tile* third = nop == 3 ? &get(2, t->input[2]) : nullptr;
+                if (!wx.empty()) {
+                    const auto& packed = wx.at(t->input[1]);
+                    close_wx(reverse, packed[0], *third, *target);
+                    if (second) close_wx(reverse, packed[1], *third, *second);
+                } else if (share_wc(stage,second!=nullptr,direct,t->input[2]) &&
+                           paired_close22(scratch,get(0,t->input[0]),get(0,t->input[0],true),
+                                          get(1,t->input[1]),*third,*target,*second)) {
+                    continue;
+                } else if (!real_c.empty() || (second && operands(stage).reuse == Reuse::CW)) {
+                    // Both signs use the same C. Pair11 also shares C*W.
+                    const int g=operands(stage).varying;
+                    product(scratch,stage,t->input[1],get(0,t->input[0]),get(1,t->input[1]),
+                            third,*target,second ? &get(g,t->input[g],true) : nullptr,second,
+                            real_c.empty() ? nullptr : real_c.at(t->input[0]).data());
+                } else {
+                    product_loop3(scratch, stage, t->input[1], get(0, t->input[0]),
+                                  get(1, t->input[1]), third, *target);
+                    if (second)
+                        product_loop3(other_scratch, stage, t->input[1], get(0, t->input[0], true),
+                                      get(1, t->input[1], true), third, *second);
                 }
             }
-        }
-        if (pack_error) std::rethrow_exception(pack_error);
-        if (worker_error) std::rethrow_exception(worker_error);
+        });
     }
 
 #if DDLA_HAS_GPU
